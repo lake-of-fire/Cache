@@ -324,14 +324,18 @@ final class HybridStorageTests: XCTestCase {
       memoryStorage: MemoryStorage<String, User>(config: MemoryConfig()),
       diskStorage: disk
     )
+    try cache.setObject(testObject, forKey: "entry.json")
     var changes = [KeyChange<User>]()
-    cache.addObserver(self, forKey: "entry.json") { _, _, change in
+    cache.addObserver(self, forKey: "entry.json") { _, storage, change in
+      XCTAssertThrowsError(try storage.memoryStorage.entry(forKey: "entry.json"))
       changes.append(change)
     }
 
-    try disk.setObject(testObject, forKey: "entry.json")
+    // Direct DiskStorage use still clears the matching hybrid memory entry and
+    // publishes its synchronous key notification after the disk deletion.
     try disk.removeObject(forKey: "entry.json")
     XCTAssertEqual(changes, [.remove])
+    XCTAssertThrowsError(try cache.memoryStorage.entry(forKey: "entry.json"))
   }
 
   func testDiskRemovalDoesNotMatchUnrelatedKeyHashInDirectory() throws {

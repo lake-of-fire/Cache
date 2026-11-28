@@ -23,9 +23,13 @@ public final class HybridStorage<Key: Hashable, Value> {
     // DiskStorage can use literal key filenames instead of hashed filenames.
     // Comparing the complete path also prevents a cache directory or another
     // key's filename from falsely matching a registered key.
-    let removedKeys = Array(keyObservations.keys).filter {
-      diskStorage.makeFilePath(for: $0) == path
+    let matchesRemovedPath: (Key) -> Bool = { key in diskStorage.makeFilePath(for: key) == path }
+    let memoryKeys = memoryStorage.allKeys.filter(matchesRemovedPath)
+    for key in memoryKeys {
+      memoryStorage.removeObject(forKey: key)
     }
+
+    let removedKeys = Array(keyObservations.keys).filter(matchesRemovedPath)
     for key in removedKeys {
       notifyObserver(forKey: key, about: .remove)
     }
@@ -53,7 +57,6 @@ extension HybridStorage: StorageAware {
   }
 
   public func removeObject(forKey key: Key) throws {
-    memoryStorage.removeObject(forKey: key)
     try diskStorage.removeObject(forKey: key)
 
     notifyStorageObservers(about: .remove(key: key))
@@ -92,8 +95,8 @@ extension HybridStorage: StorageAware {
   }
 
   public func removeExpiredObjects() throws {
-    memoryStorage.removeExpiredObjects()
     try diskStorage.removeExpiredObjects()
+    memoryStorage.removeExpiredObjects()
 
     notifyStorageObservers(about: .removeExpired)
   }
