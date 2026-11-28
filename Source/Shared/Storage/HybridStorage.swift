@@ -98,7 +98,7 @@ extension HybridStorage: StorageAware {
     }
     try diskStorage.removeExpiredObjects(onSuccessfulExpiryRemoval: { path in
       for key in memoryKeysByPath[path] ?? [] {
-        memoryStorage.removeObject(forKey: key)
+        memoryStorage.removeObjectIfExpired(forKey: key)
       }
     })
     memoryStorage.removeExpiredObjects()
