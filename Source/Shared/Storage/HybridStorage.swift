@@ -23,13 +23,9 @@ public final class HybridStorage<Key: Hashable, Value> {
     // DiskStorage can use literal key filenames instead of hashed filenames.
     // Comparing the complete path also prevents a cache directory or another
     // key's filename from falsely matching a registered key.
-    let matchesRemovedPath: (Key) -> Bool = { key in diskStorage.makeFilePath(for: key) == path }
-    let memoryKeys = memoryStorage.allKeys.filter(matchesRemovedPath)
-    for key in memoryKeys {
-      memoryStorage.removeObject(forKey: key)
+    let removedKeys = Array(keyObservations.keys).filter {
+      diskStorage.makeFilePath(for: $0) == path
     }
-
-    let removedKeys = Array(keyObservations.keys).filter(matchesRemovedPath)
     for key in removedKeys {
       notifyObserver(forKey: key, about: .remove)
     }
@@ -57,7 +53,9 @@ extension HybridStorage: StorageAware {
   }
 
   public func removeObject(forKey key: Key) throws {
-    try diskStorage.removeObject(forKey: key)
+    try diskStorage.removeObject(forKey: key, onSuccessfulRemoval: { _ in
+      memoryStorage.removeObject(forKey: key)
+    })
 
     notifyStorageObservers(about: .remove(key: key))
   }
@@ -95,7 +93,14 @@ extension HybridStorage: StorageAware {
   }
 
   public func removeExpiredObjects() throws {
-    try diskStorage.removeExpiredObjects()
+    let memoryKeysByPath = Dictionary(grouping: memoryStorage.allKeys) {
+      diskStorage.makeFilePath(for: $0)
+    }
+    try diskStorage.removeExpiredObjects(onSuccessfulExpiryRemoval: { path in
+      for key in memoryKeysByPath[path] ?? [] {
+        memoryStorage.removeObject(forKey: key)
+      }
+    })
     memoryStorage.removeExpiredObjects()
 
     notifyStorageObservers(about: .removeExpired)

@@ -116,10 +116,17 @@ extension DiskStorage: StorageAware {
     }
 
     public func removeObject(forKey key: Key) throws {
+        try removeObject(forKey: key, onSuccessfulRemoval: nil)
+    }
+
+    // The call-local completion lets HybridStorage update its owned memory tier
+    // without changing the existing onRemove observer semantics.
+    func removeObject(forKey key: Key, onSuccessfulRemoval: ((String) -> Void)?) throws {
         return try withExecutionProtection { checkpoint in
             let filePath = makeFilePath(for: key)
             try checkpoint()
             try fileManager.removeItem(atPath: filePath)
+            onSuccessfulRemoval?(filePath)
             onRemove?(filePath)
         }
     }
@@ -133,6 +140,12 @@ extension DiskStorage: StorageAware {
     }
     
     public func removeExpiredObjects() throws {
+        try removeExpiredObjects(onSuccessfulExpiryRemoval: nil)
+    }
+
+    // This completion is limited to successful expiry deletions; size-budget
+    // evictions keep the disk observer callback but do not invalidate memory.
+    func removeExpiredObjects(onSuccessfulExpiryRemoval: ((String) -> Void)?) throws {
         return try withExecutionProtection { checkpoint in
             let storageURL = URL(fileURLWithPath: path, isDirectory: true)
             let resourceKeys: [URLResourceKey] = [
@@ -182,6 +195,7 @@ extension DiskStorage: StorageAware {
             for url in filesToDelete {
                 try checkpoint()
                 try fileManager.removeItem(at: url)
+                onSuccessfulExpiryRemoval?(url.path)
                 onRemove?(url.path)
             }
 
