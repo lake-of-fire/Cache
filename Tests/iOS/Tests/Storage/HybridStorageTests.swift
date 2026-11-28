@@ -234,6 +234,24 @@ final class HybridStorageTests: XCTestCase {
     XCTAssertEqual(try memory.object(forKey: "warm"), warmValue)
   }
 
+  func testDiskExpiryKeepsMemoryEntryWithLongerExpiry() throws {
+    let directory = fileManager.temporaryDirectory
+      .appendingPathComponent("hybrid-expiry-" + UUID().uuidString, isDirectory: true)
+    defer { try? fileManager.removeItem(at: directory) }
+    let disk = try DiskStorage<String, User>(
+      config: DiskConfig(name: "ShortLivedDisk", expiry: .date(.distantPast), directory: directory),
+      transformer: TransformerFactory.forCodable(ofType: User.self)
+    )
+    let memory = MemoryStorage<String, User>(config: MemoryConfig(expiry: .never))
+    let cache = HybridStorage(memoryStorage: memory, diskStorage: disk)
+    try cache.setObject(testObject, forKey: "warm")
+
+    try cache.removeExpiredObjects()
+
+    XCTAssertFalse(fileManager.fileExists(atPath: disk.makeFilePath(for: "warm")))
+    XCTAssertEqual(try cache.object(forKey: "warm"), testObject)
+  }
+
   // MARK: - Storage observers
 
   func testAddStorageObserver() throws {
