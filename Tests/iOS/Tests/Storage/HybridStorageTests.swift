@@ -214,6 +214,26 @@ final class HybridStorageTests: XCTestCase {
     }
   }
 
+  func testDiskBudgetCompactionKeepsValidWarmMemoryEntry() throws {
+    let directory = fileManager.temporaryDirectory
+      .appendingPathComponent("hybrid-size-" + UUID().uuidString, isDirectory: true)
+    defer { try? fileManager.removeItem(at: directory) }
+    let disk = try DiskStorage<String, Data>(
+      config: DiskConfig(name: "BudgetedDisk", maxSize: 1, directory: directory),
+      transformer: TransformerFactory.forData()
+    )
+    let memory = MemoryStorage<String, Data>(config: MemoryConfig())
+    let cache = HybridStorage(memoryStorage: memory, diskStorage: disk)
+    let warmValue = Data(repeating: 0xA5, count: 64 * 1024)
+    try cache.setObject(warmValue, forKey: "warm")
+    try disk.setObject(Data(repeating: 0x5A, count: 64 * 1024), forKey: "cold")
+
+    try cache.removeExpiredObjects()
+
+    XCTAssertFalse(fileManager.fileExists(atPath: disk.makeFilePath(for: "warm")))
+    XCTAssertEqual(try memory.object(forKey: "warm"), warmValue)
+  }
+
   // MARK: - Storage observers
 
   func testAddStorageObserver() throws {
@@ -327,15 +347,15 @@ final class HybridStorageTests: XCTestCase {
     try cache.setObject(testObject, forKey: "entry.json")
     var changes = [KeyChange<User>]()
     cache.addObserver(self, forKey: "entry.json") { _, storage, change in
-      XCTAssertThrowsError(try storage.memoryStorage.entry(forKey: "entry.json"))
+      XCTAssertEqual(try? storage.memoryStorage.object(forKey: "entry.json"), testObject)
       changes.append(change)
     }
 
-    // Direct DiskStorage use still clears the matching hybrid memory entry and
-    // publishes its synchronous key notification after the disk deletion.
+    // Direct DiskStorage removal still notifies observers, but leaves the
+    // independent memory tier available to serve its valid warm entry.
     try disk.removeObject(forKey: "entry.json")
     XCTAssertEqual(changes, [.remove])
-    XCTAssertThrowsError(try cache.memoryStorage.entry(forKey: "entry.json"))
+    XCTAssertEqual(try cache.memoryStorage.object(forKey: "entry.json"), testObject)
   }
 
   func testDiskRemovalDoesNotMatchUnrelatedKeyHashInDirectory() throws {
