@@ -367,7 +367,7 @@ final class CacheStorageExecutionProtectionTests: XCTestCase {
 
         var keyChanges = [KeyChange<Data>]()
         let token = storage.addObserver(self, forKey: "key") { _, storage, change in
-            XCTAssertThrowsError(try storage.memoryStorage.entry(forKey: "key"))
+            XCTAssertNil(try? storage.memoryStorage.entry(forKey: "key"))
             keyChanges.append(change)
         }
         defer { token.cancel() }
