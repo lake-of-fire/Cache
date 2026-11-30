@@ -362,10 +362,11 @@ final class HybridStorageTests: XCTestCase {
       memoryStorage: MemoryStorage<String, User>(config: MemoryConfig()),
       diskStorage: disk
     )
-    try cache.setObject(testObject, forKey: "entry.json")
+    let expectedObject = testObject
+    try cache.setObject(expectedObject, forKey: "entry.json")
     var changes = [KeyChange<User>]()
     cache.addObserver(self, forKey: "entry.json") { _, storage, change in
-      XCTAssertEqual(try? storage.memoryStorage.object(forKey: "entry.json"), testObject)
+      XCTAssertEqual(try? storage.memoryStorage.object(forKey: "entry.json"), expectedObject)
       changes.append(change)
     }
 
@@ -373,7 +374,7 @@ final class HybridStorageTests: XCTestCase {
     // independent memory tier available to serve its valid warm entry.
     try disk.removeObject(forKey: "entry.json")
     XCTAssertEqual(changes, [.remove])
-    XCTAssertEqual(try cache.memoryStorage.object(forKey: "entry.json"), testObject)
+    XCTAssertEqual(try cache.memoryStorage.object(forKey: "entry.json"), expectedObject)
   }
 
   func testDiskRemovalDoesNotMatchUnrelatedKeyHashInDirectory() throws {
