@@ -214,6 +214,44 @@ final class HybridStorageTests: XCTestCase {
     }
   }
 
+  func testDiskBudgetCompactionKeepsValidWarmMemoryEntry() throws {
+    let directory = fileManager.temporaryDirectory
+      .appendingPathComponent("hybrid-size-" + UUID().uuidString, isDirectory: true)
+    defer { try? fileManager.removeItem(at: directory) }
+    let disk = try DiskStorage<String, Data>(
+      config: DiskConfig(name: "BudgetedDisk", maxSize: 1, directory: directory),
+      transformer: TransformerFactory.forData()
+    )
+    let memory = MemoryStorage<String, Data>(config: MemoryConfig())
+    let cache = HybridStorage(memoryStorage: memory, diskStorage: disk)
+    let warmValue = Data(repeating: 0xA5, count: 64 * 1024)
+    try cache.setObject(warmValue, forKey: "warm")
+    try disk.setObject(Data(repeating: 0x5A, count: 64 * 1024), forKey: "cold")
+
+    try cache.removeExpiredObjects()
+
+    XCTAssertFalse(fileManager.fileExists(atPath: disk.makeFilePath(for: "warm")))
+    XCTAssertEqual(try memory.object(forKey: "warm"), warmValue)
+  }
+
+  func testDiskExpiryKeepsMemoryEntryWithLongerExpiry() throws {
+    let directory = fileManager.temporaryDirectory
+      .appendingPathComponent("hybrid-expiry-" + UUID().uuidString, isDirectory: true)
+    defer { try? fileManager.removeItem(at: directory) }
+    let disk = try DiskStorage<String, User>(
+      config: DiskConfig(name: "ShortLivedDisk", expiry: .date(.distantPast), directory: directory),
+      transformer: TransformerFactory.forCodable(ofType: User.self)
+    )
+    let memory = MemoryStorage<String, User>(config: MemoryConfig(expiry: .never))
+    let cache = HybridStorage(memoryStorage: memory, diskStorage: disk)
+    try cache.setObject(testObject, forKey: "warm")
+
+    try cache.removeExpiredObjects()
+
+    XCTAssertFalse(fileManager.fileExists(atPath: disk.makeFilePath(for: "warm")))
+    XCTAssertEqual(try cache.object(forKey: "warm"), testObject)
+  }
+
   // MARK: - Storage observers
 
   func testAddStorageObserver() throws {
@@ -324,14 +362,19 @@ final class HybridStorageTests: XCTestCase {
       memoryStorage: MemoryStorage<String, User>(config: MemoryConfig()),
       diskStorage: disk
     )
+    let expectedObject = testObject
+    try cache.setObject(expectedObject, forKey: "entry.json")
     var changes = [KeyChange<User>]()
-    cache.addObserver(self, forKey: "entry.json") { _, _, change in
+    cache.addObserver(self, forKey: "entry.json") { _, storage, change in
+      XCTAssertEqual(try? storage.memoryStorage.object(forKey: "entry.json"), expectedObject)
       changes.append(change)
     }
 
-    try disk.setObject(testObject, forKey: "entry.json")
+    // Direct DiskStorage removal still notifies observers, but leaves the
+    // independent memory tier available to serve its valid warm entry.
     try disk.removeObject(forKey: "entry.json")
     XCTAssertEqual(changes, [.remove])
+    XCTAssertEqual(try cache.memoryStorage.object(forKey: "entry.json"), expectedObject)
   }
 
   func testDiskRemovalDoesNotMatchUnrelatedKeyHashInDirectory() throws {
