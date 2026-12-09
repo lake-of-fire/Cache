@@ -54,11 +54,6 @@ final public class DiskStorage<Key: Hashable, Value> {
         self.init(config: config, fileManager: fileManager, path: path, transformer: transformer, acquireExecutionLease: acquireExecutionLease)
         
         try createDirectory(checkpoint: checkpoint)
-        
-        if let protectionType = config.protectionType {
-            try checkpoint()
-            try fileManager.setAttributes([FileAttributeKey.protectionKey: protectionType], ofItemAtPath: path)
-        }
     }
     
     public required init(config: DiskConfig, fileManager: FileManager = FileManager.default, path: String, transformer: Transformer<Value>, acquireExecutionLease: CacheStorageExecutionProtection.Acquisition? = nil) {
@@ -107,11 +102,26 @@ extension DiskStorage: StorageAware {
             let data = try transformer.toData(object)
             try checkpoint()
             let filePath = makeFilePath(for: key)
+            let fileURL = URL(fileURLWithPath: filePath, isDirectory: false)
             try createDirectory(checkpoint: checkpoint)
             try checkpoint()
-            try data.write(to: URL(fileURLWithPath: filePath, isDirectory: false), options: .atomic)
+            do {
+                try data.write(to: fileURL, options: .atomic)
+            } catch let error as CocoaError where error.code == .fileNoSuchFile {
+                try createDirectory(checkpoint: checkpoint)
+                try checkpoint()
+                try data.write(to: fileURL, options: .atomic)
+            }
             try checkpoint()
-            try fileManager.setAttributes([.modificationDate: expiry.date], ofItemAtPath: filePath)
+            do {
+                try fileManager.setAttributes([.modificationDate: expiry.date], ofItemAtPath: filePath)
+            } catch let error as CocoaError where error.code == .fileNoSuchFile {
+                try createDirectory(checkpoint: checkpoint)
+                try checkpoint()
+                try data.write(to: fileURL, options: .atomic)
+                try checkpoint()
+                try fileManager.setAttributes([.modificationDate: expiry.date], ofItemAtPath: filePath)
+            }
         }
     }
 
@@ -127,7 +137,19 @@ extension DiskStorage: StorageAware {
     public func removeAll() throws {
         return try withExecutionProtection { checkpoint in
             try checkpoint()
-            try fileManager.removeItem(atPath: path)
+            // Clear contents in place rather than unlinking the root directory so concurrent
+            // writers in sibling processes never observe a transiently missing parent path,
+            // while still throwing if the cache directory itself does not exist.
+            let entries = try fileManager.contentsOfDirectory(atPath: path)
+            for entry in entries {
+                try checkpoint()
+                let entryPath = (path as NSString).appendingPathComponent(entry)
+                do {
+                    try fileManager.removeItem(atPath: entryPath)
+                } catch let error as CocoaError where error.code == .fileNoSuchFile {
+                    continue
+                }
+            }
             try createDirectory(checkpoint: checkpoint)
         }
     }
@@ -162,7 +184,12 @@ extension DiskStorage: StorageAware {
                 guard let object = fileEnumerator.nextObject() else { break }
                 guard let url = object as? URL else { continue }
                 try checkpoint()
-                let resourceValues = try url.resourceValues(forKeys: Set(resourceKeys))
+                let resourceValues: URLResourceValues
+                do {
+                    resourceValues = try url.resourceValues(forKeys: Set(resourceKeys))
+                } catch let error as CocoaError where error.code == .fileReadNoSuchFile || error.code == .fileNoSuchFile {
+                    continue
+                }
                 guard resourceValues.isDirectory != true else {
                     continue
                 }
@@ -181,7 +208,11 @@ extension DiskStorage: StorageAware {
             // Remove expired objects
             for url in filesToDelete {
                 try checkpoint()
-                try fileManager.removeItem(at: url)
+                do {
+                    try fileManager.removeItem(at: url)
+                } catch let error as CocoaError where error.code == .fileNoSuchFile {
+                    continue
+                }
                 onRemove?(url.path)
             }
 
@@ -255,13 +286,12 @@ extension DiskStorage {
 
     private func createDirectory(checkpoint: () throws -> Void) throws {
         try checkpoint()
-        guard !fileManager.fileExists(atPath: path) else {
-            return
-        }
-        
-        try checkpoint()
         try fileManager.createDirectory(atPath: path, withIntermediateDirectories: true,
                                         attributes: nil)
+        if let protectionType = config.protectionType {
+            try checkpoint()
+            try fileManager.setAttributes([FileAttributeKey.protectionKey: protectionType], ofItemAtPath: path)
+        }
     }
     
     /**
@@ -282,17 +312,18 @@ extension DiskStorage {
         let targetSize = config.maxSize / 2
         
         let sortedFiles = objects.sorted {
-            if let time1 = $0.resourceValues.contentModificationDate?.timeIntervalSinceReferenceDate,
-               let time2 = $1.resourceValues.contentModificationDate?.timeIntervalSinceReferenceDate {
-                return time1 < time2
-            } else {
-                return false
-            }
+            let time1 = $0.resourceValues.contentModificationDate?.timeIntervalSinceReferenceDate ?? -.infinity
+            let time2 = $1.resourceValues.contentModificationDate?.timeIntervalSinceReferenceDate ?? -.infinity
+            return time1 < time2
         }
         
         for file in sortedFiles {
             try checkpoint()
-            try fileManager.removeItem(at: file.url)
+            do {
+                try fileManager.removeItem(at: file.url)
+            } catch let error as CocoaError where error.code == .fileNoSuchFile {
+                continue
+            }
             onRemove?(file.url.path)
             
             if let fileSize = file.resourceValues.totalFileAllocatedSize {
