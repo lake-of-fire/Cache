@@ -354,5 +354,117 @@ final class DiskStorageTests: XCTestCase {
     XCTAssertFalse(fileManager.fileExists(atPath: hiddenPath))
   }
 
+  func testRemoveResourceObjectsDeductsConcurrentlyDeletedFileWithoutOverEvicting() throws {
+    let root = fileManager.temporaryDirectory
+      .appendingPathComponent("cache-evict-concurrent-" + UUID().uuidString, isDirectory: true)
+    defer { try? fileManager.removeItem(at: root) }
+    let payload = Data(repeating: 0x42, count: 16 * 1024)
+    let baseTime = Date().addingTimeInterval(3600)
+
+    let setupDisk = try DiskStorage<String, Data>(
+      config: DiskConfig(name: "Evict", maxSize: 0, directory: root, keysAsFilenames: true),
+      transformer: TransformerFactory.forData()
+    )
+    try setupDisk.setObject(payload, forKey: "oldest", expiry: .date(baseTime))
+    try setupDisk.setObject(payload, forKey: "middle", expiry: .date(baseTime.addingTimeInterval(10)))
+    try setupDisk.setObject(payload, forKey: "newest", expiry: .date(baseTime.addingTimeInterval(20)))
+
+    let keys: Set<URLResourceKey> = [.contentModificationDateKey, .totalFileAllocatedSizeKey]
+    let urls = ["oldest", "middle", "newest"].map { URL(fileURLWithPath: setupDisk.makeFilePath(for: $0)) }
+    let objects: [ResourceObject] = try urls.map { url in
+      (url: url, resourceValues: try url.resourceValues(forKeys: keys))
+    }
+    let allocatedSizes = try objects.map { try XCTUnwrap($0.resourceValues.totalFileAllocatedSize) }
+    XCTAssertTrue(allocatedSizes.allSatisfy { $0 > 0 })
+    let oldestSize = UInt(allocatedSizes[0])
+    let middleSize = UInt(allocatedSizes[1])
+    let newestSize = UInt(allocatedSizes[2])
+    let totalSize = oldestSize + middleSize + newestSize
+
+    // Set maxSize so totalSize > maxSize and targetSize == newestSize, requiring eviction
+    // of oldest and middle (leaving newest untouched).
+    let disk = DiskStorage<String, Data>(
+      config: DiskConfig(name: "Evict", maxSize: newestSize * 2, directory: root, keysAsFilenames: true),
+      fileManager: fileManager,
+      path: setupDisk.path,
+      transformer: TransformerFactory.forData()
+    )
+    var removedPaths: [String] = []
+    disk.onRemove = { removedPaths.append($0) }
+
+    // Simulate concurrent deletion of the oldest file before eviction runs.
+    try fileManager.removeItem(at: urls[0])
+
+    try disk.removeResourceObjects(objects, totalSize: totalSize)
+
+    XCTAssertEqual(removedPaths, [urls[1].path],
+                   "Concurrently missing file must skip onRemove while still deducting its size")
+    XCTAssertFalse(fileManager.fileExists(atPath: urls[1].path))
+    XCTAssertTrue(fileManager.fileExists(atPath: urls[2].path),
+                  "Newest live entry must not be over-evicted after concurrent deletion")
+  }
+
+  func testRemoveResourceObjectsClampsUnderflowAndStopsAtZeroTargetSize() throws {
+    let root = fileManager.temporaryDirectory
+      .appendingPathComponent("cache-evict-underflow-" + UUID().uuidString, isDirectory: true)
+    defer { try? fileManager.removeItem(at: root) }
+    let payload = Data(repeating: 0x43, count: 16 * 1024)
+    let baseTime = Date().addingTimeInterval(3600)
+
+    let setupDisk = try DiskStorage<String, Data>(
+      config: DiskConfig(name: "Underflow", maxSize: 0, directory: root, keysAsFilenames: true),
+      transformer: TransformerFactory.forData()
+    )
+    try setupDisk.setObject(payload, forKey: "first", expiry: .date(baseTime))
+    try setupDisk.setObject(payload, forKey: "second", expiry: .date(baseTime.addingTimeInterval(10)))
+
+    let keys: Set<URLResourceKey> = [.contentModificationDateKey, .totalFileAllocatedSizeKey]
+    let firstURL = URL(fileURLWithPath: setupDisk.makeFilePath(for: "first"))
+    let secondURL = URL(fileURLWithPath: setupDisk.makeFilePath(for: "second"))
+    let objects: [ResourceObject] = [
+      (url: firstURL, resourceValues: try firstURL.resourceValues(forKeys: keys)),
+      (url: secondURL, resourceValues: try secondURL.resourceValues(forKeys: keys)),
+    ]
+    let firstAllocated = try XCTUnwrap(objects[0].resourceValues.totalFileAllocatedSize)
+    XCTAssertGreaterThan(firstAllocated, 2)
+
+    // maxSize == 1 yields targetSize == 0; totalSize (2) < firstAllocated tests both
+    // saturating subtraction (no UInt underflow trap) and termination at totalSize == targetSize == 0.
+    let disk = DiskStorage<String, Data>(
+      config: DiskConfig(name: "Underflow", maxSize: 1, directory: root, keysAsFilenames: true),
+      fileManager: fileManager,
+      path: setupDisk.path,
+      transformer: TransformerFactory.forData()
+    )
+
+    try disk.removeResourceObjects(objects, totalSize: 2)
+
+    XCTAssertFalse(fileManager.fileExists(atPath: firstURL.path))
+    XCTAssertTrue(fileManager.fileExists(atPath: secondURL.path),
+                  "Eviction must break once totalSize reaches targetSize (0) instead of evicting all files")
+  }
+
+  func testRemoveExpiredObjectsHandlesZeroByteFilesWithoutUnderflow() throws {
+    let root = fileManager.temporaryDirectory
+      .appendingPathComponent("cache-evict-zero-" + UUID().uuidString, isDirectory: true)
+    defer { try? fileManager.removeItem(at: root) }
+    let baseTime = Date().addingTimeInterval(3600)
+
+    let disk = try DiskStorage<String, Data>(
+      config: DiskConfig(name: "ZeroBytes", maxSize: 1, directory: root, keysAsFilenames: true),
+      transformer: TransformerFactory.forData()
+    )
+    try disk.setObject(Data(), forKey: "empty-oldest", expiry: .date(baseTime))
+    try disk.setObject(Data(repeating: 0x44, count: 16 * 1024), forKey: "large-middle", expiry: .date(baseTime.addingTimeInterval(10)))
+    try disk.setObject(Data(), forKey: "empty-newest", expiry: .date(baseTime.addingTimeInterval(20)))
+
+    try disk.removeExpiredObjects()
+
+    XCTAssertFalse(fileManager.fileExists(atPath: disk.makeFilePath(for: "empty-oldest")))
+    XCTAssertFalse(fileManager.fileExists(atPath: disk.makeFilePath(for: "large-middle")))
+    XCTAssertTrue(fileManager.fileExists(atPath: disk.makeFilePath(for: "empty-newest")),
+                  "Zero-byte newest entry should remain once totalSize drops to 0 <= targetSize")
+  }
+
 }
 

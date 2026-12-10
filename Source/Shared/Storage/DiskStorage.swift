@@ -201,7 +201,8 @@ extension DiskStorage: StorageAware {
 
                 if let fileSize = resourceValues.totalFileAllocatedSize {
                     if fileSize > 0 {
-                        totalSize += UInt(fileSize)
+                        let (nextTotal, overflow) = totalSize.addingReportingOverflow(UInt(fileSize))
+                        totalSize = overflow ? .max : nextTotal
                     }
                     resourceObjects.append((url: url, resourceValues: resourceValues))
                 }
@@ -334,7 +335,7 @@ extension DiskStorage {
                 totalSize = totalSize > size ? totalSize - size : 0
             }
             
-            if totalSize < targetSize {
+            if totalSize <= targetSize {
                 break
             }
         }
