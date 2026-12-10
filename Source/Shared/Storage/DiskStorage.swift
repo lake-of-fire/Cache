@@ -321,13 +321,15 @@ extension DiskStorage {
             try checkpoint()
             do {
                 try fileManager.removeItem(at: file.url)
+                onRemove?(file.url.path)
             } catch let error as CocoaError where error.code == .fileNoSuchFile {
-                continue
+                // File was already deleted concurrently; deduct its size below so
+                // live entries are not over-evicted, while skipping onRemove.
             }
-            onRemove?(file.url.path)
             
-            if let fileSize = file.resourceValues.totalFileAllocatedSize {
-                totalSize -= UInt(fileSize)
+            if let fileSize = file.resourceValues.totalFileAllocatedSize, fileSize > 0 {
+                let size = UInt(fileSize)
+                totalSize = totalSize > size ? totalSize - size : 0
             }
             
             if totalSize < targetSize {
