@@ -200,7 +200,9 @@ extension DiskStorage: StorageAware {
                 }
 
                 if let fileSize = resourceValues.totalFileAllocatedSize {
-                    totalSize += UInt(fileSize)
+                    if fileSize > 0 {
+                        totalSize += UInt(fileSize)
+                    }
                     resourceObjects.append((url: url, resourceValues: resourceValues))
                 }
             }
