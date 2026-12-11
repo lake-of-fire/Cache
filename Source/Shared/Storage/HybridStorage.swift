@@ -53,8 +53,9 @@ extension HybridStorage: StorageAware {
   }
 
   public func removeObject(forKey key: Key) throws {
-    memoryStorage.removeObject(forKey: key)
-    try diskStorage.removeObject(forKey: key)
+    try diskStorage.removeObject(forKey: key, onSuccessfulRemoval: { _ in
+      self.memoryStorage.removeObject(forKey: key)
+    })
 
     notifyStorageObservers(about: .remove(key: key))
   }
@@ -92,8 +93,15 @@ extension HybridStorage: StorageAware {
   }
 
   public func removeExpiredObjects() throws {
+    let memoryKeysByPath = Dictionary(grouping: memoryStorage.allKeys) {
+      diskStorage.makeFilePath(for: $0)
+    }
+    try diskStorage.removeExpiredObjects(onSuccessfulExpiryRemoval: { path in
+      for key in memoryKeysByPath[path] ?? [] {
+        self.memoryStorage.removeObjectIfExpired(forKey: key)
+      }
+    })
     memoryStorage.removeExpiredObjects()
-    try diskStorage.removeExpiredObjects()
 
     notifyStorageObservers(about: .removeExpired)
   }
