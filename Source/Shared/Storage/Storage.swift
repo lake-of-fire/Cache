@@ -9,7 +9,7 @@ public final class Storage<Key: Hashable, Value> {
   private let asyncStorage: AsyncStorage<Key, Value>
   private let hybridStorage: HybridStorage<Key, Value>
   private let serialQueue: DispatchQueue
-  private let serialQueueKey = DispatchSpecificKey<Void>()
+  private let serialQueueKey: DispatchSpecificKey<Void>
 
   /// Initialize storage with configuration options.
   ///
@@ -35,19 +35,36 @@ public final class Storage<Key: Hashable, Value> {
   ///
   /// - Parameter syncStorage: Synchronous storage
   /// - Paraeter: asyncStorage: Asynchronous storage
-  public init(hybridStorage: HybridStorage<Key, Value>) {
-    self.hybridStorage = hybridStorage
+  public convenience init(hybridStorage: HybridStorage<Key, Value>) {
     let queue = DispatchQueue(label: "Cache.Storage.SerialQueue")
-    queue.setSpecific(key: serialQueueKey, value: ())
-    self.serialQueue = queue
+    let queueKey = DispatchSpecificKey<Void>()
+    queue.setSpecific(key: queueKey, value: ())
+    self.init(
+      hybridStorage: hybridStorage,
+      serialQueue: queue,
+      serialQueueKey: queueKey
+    )
+  }
+
+  private init(
+    hybridStorage: HybridStorage<Key, Value>,
+    serialQueue: DispatchQueue,
+    serialQueueKey: DispatchSpecificKey<Void>
+  ) {
+    self.hybridStorage = hybridStorage
+    self.serialQueue = serialQueue
+    self.serialQueueKey = serialQueueKey
+    if serialQueue.getSpecific(key: serialQueueKey) == nil {
+      serialQueue.setSpecific(key: serialQueueKey, value: ())
+    }
     self.syncStorage = SyncStorage(
       storage: hybridStorage,
-      serialQueue: queue,
+      serialQueue: serialQueue,
       serialQueueKey: serialQueueKey
     )
     self.asyncStorage = AsyncStorage(
       storage: hybridStorage,
-      serialQueue: queue
+      serialQueue: serialQueue
     )
   }
 
@@ -106,7 +123,11 @@ extension Storage: StorageAware {
 
 public extension Storage {
   func transform<U>(transformer: Transformer<U>) -> Storage<Key, U> {
-    return Storage<Key, U>(hybridStorage: hybridStorage.transform(transformer: transformer))
+    return Storage<Key, U>(
+      hybridStorage: hybridStorage.transform(transformer: transformer),
+      serialQueue: serialQueue,
+      serialQueueKey: serialQueueKey
+    )
   }
 }
 

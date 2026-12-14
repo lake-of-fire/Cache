@@ -104,11 +104,7 @@ extension MemoryStorage {
     let snapshot = withKeysLock { Array(keyTokens) }
     for (key, token) in snapshot {
       guard let capsule = cache.object(forKey: WrappedKey(key)) else {
-        withKeysLock {
-          if keyTokens[key] == token {
-            keyTokens.removeValue(forKey: key)
-          }
-        }
+        handleEvictedCapsule(token: token, forKey: key)
         continue
       }
       if capsule.expiry.isExpired {
@@ -121,11 +117,7 @@ extension MemoryStorage {
     let expectedToken = withKeysLock { keyTokens[key] }
     guard let capsule = cache.object(forKey: WrappedKey(key)) else {
       if let expectedToken {
-        withKeysLock {
-          if keyTokens[key] == expectedToken {
-            keyTokens.removeValue(forKey: key)
-          }
-        }
+        handleEvictedCapsule(token: expectedToken, forKey: key)
       }
       return
     }
