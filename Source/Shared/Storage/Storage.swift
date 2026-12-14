@@ -8,6 +8,8 @@ public final class Storage<Key: Hashable, Value> {
   private let syncStorage: SyncStorage<Key, Value>
   private let asyncStorage: AsyncStorage<Key, Value>
   private let hybridStorage: HybridStorage<Key, Value>
+  private let serialQueue: DispatchQueue
+  private let serialQueueKey = DispatchSpecificKey<Void>()
 
   /// Initialize storage with configuration options.
   ///
@@ -35,14 +37,33 @@ public final class Storage<Key: Hashable, Value> {
   /// - Paraeter: asyncStorage: Asynchronous storage
   public init(hybridStorage: HybridStorage<Key, Value>) {
     self.hybridStorage = hybridStorage
+    let queue = DispatchQueue(label: "Cache.Storage.SerialQueue")
+    queue.setSpecific(key: serialQueueKey, value: ())
+    self.serialQueue = queue
     self.syncStorage = SyncStorage(
       storage: hybridStorage,
-      serialQueue: DispatchQueue(label: "Cache.SyncStorage.SerialQueue")
+      serialQueue: queue,
+      serialQueueKey: serialQueueKey
     )
     self.asyncStorage = AsyncStorage(
       storage: hybridStorage,
-      serialQueue: DispatchQueue(label: "Cache.AsyncStorage.SerialQueue")
+      serialQueue: queue
     )
+  }
+
+  private static func onSerialQueue<T>(
+    _ queue: DispatchQueue,
+    key: DispatchSpecificKey<Void>,
+    _ work: () throws -> T
+  ) rethrows -> T {
+    if DispatchQueue.getSpecific(key: key) != nil {
+      return try work()
+    }
+    return try queue.sync(execute: work)
+  }
+
+  private func onSerialQueue<T>(_ work: () throws -> T) rethrows -> T {
+    try Self.onSerialQueue(serialQueue, key: serialQueueKey, work)
   }
 
   /// Used for async operations
@@ -95,14 +116,25 @@ extension Storage: StorageObservationRegistry {
     _ observer: O,
     closure: @escaping (O, Storage, StorageChange<Key>) -> Void
   ) -> ObservationToken {
-    return hybridStorage.addStorageObserver(observer) { [weak self] observer, _, change in
-      guard let strongSelf = self else { return }
-      closure(observer, strongSelf, change)
+    let token = onSerialQueue {
+      hybridStorage.addStorageObserver(observer) { [weak self] observer, _, change in
+        guard let strongSelf = self else { return }
+        closure(observer, strongSelf, change)
+      }
+    }
+    let queue = self.serialQueue
+    let queueKey = self.serialQueueKey
+    return ObservationToken {
+      Storage.onSerialQueue(queue, key: queueKey) {
+        token.cancel()
+      }
     }
   }
 
   public func removeAllStorageObservers() {
-    hybridStorage.removeAllStorageObservers()
+    onSerialQueue {
+      hybridStorage.removeAllStorageObservers()
+    }
   }
 }
 
@@ -113,24 +145,39 @@ extension Storage: KeyObservationRegistry {
     forKey key: Key,
     closure: @escaping (O, Storage, KeyChange<Value>) -> Void
   ) -> ObservationToken {
-    return hybridStorage.addObserver(observer, forKey: key) { [weak self] observer, _, change in
-      guard let strongSelf = self else { return }
-      closure(observer, strongSelf, change)
+    let token = onSerialQueue {
+      hybridStorage.addObserver(observer, forKey: key) { [weak self] observer, _, change in
+        guard let strongSelf = self else { return }
+        closure(observer, strongSelf, change)
+      }
+    }
+    let queue = self.serialQueue
+    let queueKey = self.serialQueueKey
+    return ObservationToken {
+      Storage.onSerialQueue(queue, key: queueKey) {
+        token.cancel()
+      }
     }
   }
 
   public func removeObserver(forKey key: Key) {
-    hybridStorage.removeObserver(forKey: key)
+    onSerialQueue {
+      hybridStorage.removeObserver(forKey: key)
+    }
   }
 
   public func removeAllKeyObservers() {
-    hybridStorage.removeAllKeyObservers()
+    onSerialQueue {
+      hybridStorage.removeAllKeyObservers()
+    }
   }
 }
 
 public extension Storage {
   /// Returns the total size of the DiskStorage of the underlying HybridStorage in bytes.
   var totalDiskStorageSize: Int? {
-    return self.hybridStorage.diskStorage.totalSize
+    return onSerialQueue {
+      self.hybridStorage.diskStorage.totalSize
+    }
   }
 }
