@@ -1,5 +1,19 @@
 import Foundation
 
+private final class MemoryCacheDelegate: NSObject, NSCacheDelegate {
+  private let onEvict: (MemoryCapsule) -> Void
+
+  init(onEvict: @escaping (MemoryCapsule) -> Void) {
+    self.onEvict = onEvict
+    super.init()
+  }
+
+  func cache(_ cache: NSCache<AnyObject, AnyObject>, willEvictObject obj: Any) {
+    guard let capsule = obj as? MemoryCapsule else { return }
+    onEvict(capsule)
+  }
+}
+
 public class MemoryStorage<Key: Hashable, Value>: StorageAware {
   final class WrappedKey: NSObject {
     let key: Key
@@ -18,8 +32,10 @@ public class MemoryStorage<Key: Hashable, Value>: StorageAware {
   }
 
   fileprivate let cache = NSCache<WrappedKey, MemoryCapsule>()
-  // Memory cache keys
-  fileprivate var keys = Set<Key>()
+  private let keysLock = NSLock()
+  // Memory cache keys mapped to the active capsule token
+  fileprivate var keyTokens = [Key: UUID]()
+  private var cacheDelegate: MemoryCacheDelegate?
   /// Configuration
   fileprivate let config: MemoryConfig
 
@@ -27,12 +43,36 @@ public class MemoryStorage<Key: Hashable, Value>: StorageAware {
     self.config = config
     self.cache.countLimit = Int(config.countLimit)
     self.cache.totalCostLimit = Int(config.totalCostLimit)
+    let delegate = MemoryCacheDelegate { [weak self] capsule in
+      guard let self, let key = capsule.key as? Key else { return }
+      self.handleEvictedCapsule(token: capsule.token, forKey: key)
+    }
+    self.cacheDelegate = delegate
+    self.cache.delegate = delegate
+  }
+
+  deinit {
+    cache.delegate = nil
+  }
+
+  fileprivate func withKeysLock<T>(_ work: () -> T) -> T {
+    keysLock.lock()
+    defer { keysLock.unlock() }
+    return work()
+  }
+
+  private func handleEvictedCapsule(token: UUID, forKey key: Key) {
+    withKeysLock {
+      if keyTokens[key] == token {
+        keyTokens.removeValue(forKey: key)
+      }
+    }
   }
 }
 
 extension MemoryStorage {
   public var allKeys: [Key] {
-    Array(keys)
+    withKeysLock { Array(keyTokens.keys) }
   }
 
   public var allObjects: [Value] {
@@ -40,37 +80,64 @@ extension MemoryStorage {
   }
 
   public func setObject(_ object: Value, forKey key: Key, expiry: Expiry? = nil) {
-    let capsule = MemoryCapsule(value: object, expiry: .date(expiry?.date ?? config.expiry.date))
+    let token = UUID()
+    let capsule = MemoryCapsule(
+      value: object,
+      expiry: .date(expiry?.date ?? config.expiry.date),
+      key: key,
+      token: token
+    )
+    withKeysLock {
+      keyTokens[key] = token
+    }
     cache.setObject(capsule, forKey: WrappedKey(key))
-    keys.insert(key)
   }
 
   public func removeAll() {
+    withKeysLock {
+      keyTokens.removeAll()
+    }
     cache.removeAllObjects()
-    keys.removeAll()
   }
 
   public func removeExpiredObjects() {
-    let allKeys = keys
-    for key in allKeys {
-      removeObjectIfExpired(forKey: key)
+    let snapshot = withKeysLock { Array(keyTokens) }
+    for (key, token) in snapshot {
+      guard let capsule = cache.object(forKey: WrappedKey(key)) else {
+        handleEvictedCapsule(token: token, forKey: key)
+        continue
+      }
+      if capsule.expiry.isExpired {
+        removeObject(forKey: key)
+      }
     }
   }
 
   public func removeObjectIfExpired(forKey key: Key) {
-    if let capsule = cache.object(forKey: WrappedKey(key)), capsule.expiry.isExpired {
+    let expectedToken = withKeysLock { keyTokens[key] }
+    guard let capsule = cache.object(forKey: WrappedKey(key)) else {
+      if let expectedToken {
+        handleEvictedCapsule(token: expectedToken, forKey: key)
+      }
+      return
+    }
+    if capsule.expiry.isExpired {
       removeObject(forKey: key)
     }
   }
 
   public func removeObject(forKey key: Key) {
+    withKeysLock {
+      keyTokens.removeValue(forKey: key)
+    }
     cache.removeObject(forKey: WrappedKey(key))
-    keys.remove(key)
   }
     
   public func removeInMemoryObject(forKey key: Key) throws {
+    withKeysLock {
+      keyTokens.removeValue(forKey: key)
+    }
     cache.removeObject(forKey: WrappedKey(key))
-    keys.remove(key)
   }
 
   public func entry(forKey key: Key) throws -> Entry<Value> {

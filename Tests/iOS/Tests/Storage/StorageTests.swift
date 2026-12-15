@@ -250,6 +250,58 @@ final class StorageTests: XCTestCase {
     XCTAssertTrue(changes1.isEmpty)
     XCTAssertTrue(changes2.isEmpty)
   }
+
+  func testReentrantObserverRemovalDoesNotDeadlock() throws {
+    var observedCount = 0
+    var token: ObservationToken?
+    token = storage.addStorageObserver(self) { _, storage, _ in
+      observedCount += 1
+      token?.cancel()
+      storage.removeAllKeyObservers()
+    }
+
+    try storage.setObject(user, forKey: "user1")
+    try storage.setObject(user, forKey: "user2")
+
+    XCTAssertEqual(observedCount, 1)
+  }
+
+  func testReentrantSyncReadInsideAsyncCompletionAndObserversDoesNotDeadlock() throws {
+    try storage.setObject(user, forKey: "user1")
+
+    var storageObserverRead: User?
+    let storageToken = storage.addStorageObserver(self) { _, storage, change in
+      if case .add(let key) = change, key == "user2" {
+        storageObserverRead = try? storage.object(forKey: "user1")
+      }
+    }
+    defer { storageToken.cancel() }
+
+    var keyObserverRead: User?
+    let keyToken = storage.addObserver(self, forKey: "user2") { _, storage, _ in
+      keyObserverRead = try? storage.object(forKey: "user1")
+    }
+    defer { keyToken.cancel() }
+
+    try storage.setObject(user, forKey: "user2")
+    XCTAssertEqual(storageObserverRead, user)
+    XCTAssertEqual(keyObserverRead, user)
+
+    let expectation = self.expectation(description: "sync read inside async completion")
+    storage.async.object(forKey: "user1") { result in
+      switch result {
+      case .success(let asyncUser):
+        XCTAssertEqual(asyncUser, self.user)
+        let syncUser = try? self.storage.object(forKey: "user1")
+        XCTAssertEqual(syncUser, self.user)
+        expectation.fulfill()
+      case .failure(let error):
+        XCTFail("Unexpected error: \(error)")
+      }
+    }
+
+    wait(for: [expectation], timeout: 2)
+  }
 }
 
 private class ObserverMock {}

@@ -6,65 +6,75 @@ import Dispatch
 public class SyncStorage<Key: Hashable, Value> {
   public let innerStorage: HybridStorage<Key, Value>
   public let serialQueue: DispatchQueue
+  private let serialQueueKey: DispatchSpecificKey<Void>
 
-  public init(storage: HybridStorage<Key, Value>, serialQueue: DispatchQueue) {
+  public init(
+    storage: HybridStorage<Key, Value>,
+    serialQueue: DispatchQueue,
+    serialQueueKey: DispatchSpecificKey<Void> = DispatchSpecificKey<Void>()
+  ) {
     self.innerStorage = storage
     self.serialQueue = serialQueue
+    self.serialQueueKey = serialQueueKey
+    if serialQueue.getSpecific(key: serialQueueKey) == nil {
+      serialQueue.setSpecific(key: serialQueueKey, value: ())
+    }
+  }
+
+  private func onSerialQueue<T>(_ work: () throws -> T) rethrows -> T {
+    if DispatchQueue.getSpecific(key: serialQueueKey) != nil {
+      return try work()
+    }
+    return try serialQueue.sync(execute: work)
   }
 }
 
 extension SyncStorage: StorageAware {
   public var allKeys: [Key] {
-    var keys: [Key]!
-    serialQueue.sync {
-      keys = self.innerStorage.allKeys
+    onSerialQueue {
+      self.innerStorage.allKeys
     }
-    return keys
   }
 
   public var allObjects: [Value] {
-    var objects: [Value]!
-    serialQueue.sync {
-      objects = self.innerStorage.allObjects
+    onSerialQueue {
+      self.innerStorage.allObjects
     }
-    return objects
   }
 
   public func entry(forKey key: Key) throws -> Entry<Value> {
-    var entry: Entry<Value>!
-    try serialQueue.sync {
-      entry = try innerStorage.entry(forKey: key)
+    try onSerialQueue {
+      try innerStorage.entry(forKey: key)
     }
-    return entry
   }
 
   public func removeObject(forKey key: Key) throws {
-    try serialQueue.sync {
+    try onSerialQueue {
       try self.innerStorage.removeObject(forKey: key)
     }
   }
 
   public func setObject(_ object: Value, forKey key: Key, expiry: Expiry? = nil) throws {
-    try serialQueue.sync {
+    try onSerialQueue {
       try innerStorage.setObject(object, forKey: key, expiry: expiry)
     }
   }
 
   public func removeAll() throws {
-    try serialQueue.sync {
+    try onSerialQueue {
       try innerStorage.removeAll()
     }
   }
 
   public func removeExpiredObjects() throws {
-    try serialQueue.sync {
+    try onSerialQueue {
       try innerStorage.removeExpiredObjects()
     }
   }
 
   public func removeInMemoryObject(forKey key: Key) throws {
-    try serialQueue.sync {
-    try self.innerStorage.removeInMemoryObject(forKey: key)
+    try onSerialQueue {
+      try self.innerStorage.removeInMemoryObject(forKey: key)
     }
   }
 
@@ -74,7 +84,8 @@ public extension SyncStorage {
   func transform<U>(transformer: Transformer<U>) -> SyncStorage<Key, U> {
     let storage = SyncStorage<Key, U>(
       storage: innerStorage.transform(transformer: transformer),
-      serialQueue: serialQueue
+      serialQueue: serialQueue,
+      serialQueueKey: serialQueueKey
     )
 
     return storage

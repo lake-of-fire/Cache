@@ -113,4 +113,29 @@ final class MemoryStorageTests: XCTestCase {
     XCTAssertNil(object1)
     XCTAssertNotNil(object2)
   }
+
+  func testOverwritingKeyRetainsKeyInAllKeys() {
+    let updated = User(firstName: "Arya", lastName: "Stark")
+    storage.setObject(testObject, forKey: key)
+    storage.setObject(updated, forKey: key)
+
+    XCTAssertEqual(Set(storage.allKeys), [key])
+    XCTAssertEqual(try? storage.object(forKey: key), updated)
+  }
+
+  func testEvictionPrunesEvictedKeysFromAllKeys() {
+    let boundedStorage = MemoryStorage<String, User>(
+      config: MemoryConfig(expiry: .never, countLimit: 2, totalCostLimit: 0)
+    )
+    for index in 0..<25 {
+      boundedStorage.setObject(testObject, forKey: "key-\(index)")
+    }
+    boundedStorage.removeExpiredObjects()
+
+    let remainingKeys = boundedStorage.allKeys
+    XCTAssertLessThan(remainingKeys.count, 25)
+    for remainingKey in remainingKeys {
+      XCTAssertNotNil(try? boundedStorage.object(forKey: remainingKey))
+    }
+  }
 }
