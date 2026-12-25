@@ -131,11 +131,25 @@ extension DiskStorage: StorageAware {
 
     // The call-local completion lets HybridStorage update its owned memory tier
     // without changing the existing onRemove observer semantics.
-    func removeObject(forKey key: Key, onSuccessfulRemoval: ((String) -> Void)?) throws {
+    func removeObject(
+        forKey key: Key,
+        onSuccessfulRemoval: ((String) -> Void)?,
+        onConfirmedMissing: (() -> Void)? = nil
+    ) throws {
         return try withExecutionProtection { checkpoint in
             let filePath = makeFilePath(for: key)
             try checkpoint()
-            try fileManager.removeItem(atPath: filePath)
+            do {
+                try fileManager.removeItem(atPath: filePath)
+            } catch let error as CocoaError where error.code == .fileNoSuchFile {
+                try checkpoint()
+                guard !fileManager.fileExists(atPath: filePath), let onConfirmedMissing else {
+                    throw error
+                }
+                try checkpoint()
+                onConfirmedMissing()
+                return
+            }
             onSuccessfulRemoval?(filePath)
             onRemove?(filePath)
         }

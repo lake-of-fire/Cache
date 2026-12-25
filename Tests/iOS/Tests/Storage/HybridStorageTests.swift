@@ -227,11 +227,17 @@ final class HybridStorageTests: XCTestCase {
     let warmValue = Data(repeating: 0xA5, count: 64 * 1024)
     try cache.setObject(warmValue, forKey: "warm")
     try disk.setObject(Data(repeating: 0x5A, count: 64 * 1024), forKey: "cold")
+    var keyChanges = [KeyChange<Data>]()
+    let keyToken = cache.addObserver(self, forKey: "warm") { _, _, change in
+      keyChanges.append(change)
+    }
+    defer { keyToken.cancel() }
 
     try cache.removeExpiredObjects()
 
     XCTAssertFalse(fileManager.fileExists(atPath: disk.makeFilePath(for: "warm")))
     XCTAssertEqual(try memory.object(forKey: "warm"), warmValue)
+    XCTAssertTrue(keyChanges.isEmpty)
   }
 
   func testDiskExpiryKeepsMemoryEntryWithLongerExpiry() throws {
@@ -245,11 +251,89 @@ final class HybridStorageTests: XCTestCase {
     let memory = MemoryStorage<String, User>(config: MemoryConfig(expiry: .never))
     let cache = HybridStorage(memoryStorage: memory, diskStorage: disk)
     try cache.setObject(testObject, forKey: "warm")
+    var keyChanges = [KeyChange<User>]()
+    let keyToken = cache.addObserver(self, forKey: "warm") { _, _, change in
+      keyChanges.append(change)
+    }
+    defer { keyToken.cancel() }
 
     try cache.removeExpiredObjects()
 
     XCTAssertFalse(fileManager.fileExists(atPath: disk.makeFilePath(for: "warm")))
     XCTAssertEqual(try cache.object(forKey: "warm"), testObject)
+    XCTAssertTrue(keyChanges.isEmpty)
+  }
+
+  func testExplicitRemovalAfterDiskCompactionClearsWarmValueOnce() throws {
+    let directory = fileManager.temporaryDirectory
+      .appendingPathComponent("hybrid-explicit-after-compaction-" + UUID().uuidString, isDirectory: true)
+    defer { try? fileManager.removeItem(at: directory) }
+    let disk = try DiskStorage<String, Data>(
+      config: DiskConfig(name: "ExplicitAfterCompaction", maxSize: 1, directory: directory),
+      transformer: TransformerFactory.forData()
+    )
+    let memory = MemoryStorage<String, Data>(config: MemoryConfig())
+    let cache = HybridStorage(memoryStorage: memory, diskStorage: disk)
+    let warmValue = Data(repeating: 0xA5, count: 64 * 1024)
+    try cache.setObject(warmValue, forKey: "warm")
+    try disk.setObject(Data(repeating: 0x5A, count: 64 * 1024), forKey: "cold")
+
+    var keyChanges = [KeyChange<Data>]()
+    var storageChanges = [StorageChange<String>]()
+    let keyToken = cache.addObserver(self, forKey: "warm") { _, _, change in
+      keyChanges.append(change)
+    }
+    let storageToken = cache.addStorageObserver(self) { _, _, change in
+      storageChanges.append(change)
+    }
+    defer {
+      keyToken.cancel()
+      storageToken.cancel()
+    }
+
+    try cache.removeExpiredObjects()
+    XCTAssertFalse(fileManager.fileExists(atPath: disk.makeFilePath(for: "warm")))
+    XCTAssertEqual(try memory.object(forKey: "warm"), warmValue)
+    XCTAssertTrue(keyChanges.isEmpty)
+    XCTAssertEqual(storageChanges, [.removeExpired])
+
+    try cache.removeObject(forKey: "warm")
+    XCTAssertFalse(memory.objectExists(forKey: "warm"))
+    XCTAssertEqual(keyChanges, [.remove])
+    XCTAssertEqual(storageChanges, [.removeExpired, .remove(key: "warm")])
+
+    XCTAssertThrowsError(try cache.removeObject(forKey: "warm"))
+    XCTAssertEqual(keyChanges, [.remove])
+    XCTAssertEqual(storageChanges, [.removeExpired, .remove(key: "warm")])
+  }
+
+  func testRemovingKeyWhenBothHybridTiersAreAbsentStillThrows() throws {
+    let directory = fileManager.temporaryDirectory
+      .appendingPathComponent("hybrid-absent-" + UUID().uuidString, isDirectory: true)
+    defer { try? fileManager.removeItem(at: directory) }
+    let disk = try DiskStorage<String, Data>(
+      config: DiskConfig(name: "AbsentHybrid", directory: directory),
+      transformer: TransformerFactory.forData()
+    )
+    let memory = MemoryStorage<String, Data>(config: MemoryConfig())
+    let cache = HybridStorage(memoryStorage: memory, diskStorage: disk)
+    var keyChanges = [KeyChange<Data>]()
+    var storageChanges = [StorageChange<String>]()
+    let keyToken = cache.addObserver(self, forKey: "missing") { _, _, change in
+      keyChanges.append(change)
+    }
+    let storageToken = cache.addStorageObserver(self) { _, _, change in
+      storageChanges.append(change)
+    }
+    defer {
+      keyToken.cancel()
+      storageToken.cancel()
+    }
+
+    XCTAssertThrowsError(try cache.removeObject(forKey: "missing"))
+    XCTAssertFalse(memory.objectExists(forKey: "missing"))
+    XCTAssertTrue(keyChanges.isEmpty)
+    XCTAssertTrue(storageChanges.isEmpty)
   }
 
   // MARK: - Storage observers
@@ -350,7 +434,7 @@ final class HybridStorageTests: XCTestCase {
     XCTAssertEqual(currentEvents, 1)
   }
 
-  func testNamedDiskFilenameRemovalNotifiesTheRegisteredKey() throws {
+  func testNamedDiskFilenameRemovalKeepsWarmHybridValueReadable() throws {
     let directory = fileManager.temporaryDirectory
       .appendingPathComponent("named-observer-" + UUID().uuidString, isDirectory: true)
     defer { try? fileManager.removeItem(at: directory) }
@@ -365,15 +449,22 @@ final class HybridStorageTests: XCTestCase {
     let expectedObject = testObject
     try cache.setObject(expectedObject, forKey: "entry.json")
     var changes = [KeyChange<User>]()
+    var removedPaths = [String]()
+    let previousOnRemove = disk.onRemove
+    disk.onRemove = { path in
+      removedPaths.append(path)
+      previousOnRemove?(path)
+    }
     cache.addObserver(self, forKey: "entry.json") { _, storage, change in
       XCTAssertEqual(try? storage.memoryStorage.object(forKey: "entry.json"), expectedObject)
       changes.append(change)
     }
 
-    // Direct DiskStorage removal still notifies observers, but leaves the
-    // independent memory tier available to serve its valid warm entry.
+    // Direct DiskStorage removal preserves its callback while the warm hybrid
+    // tier remains readable, so the hybrid key observer must not report removal.
     try disk.removeObject(forKey: "entry.json")
-    XCTAssertEqual(changes, [.remove])
+    XCTAssertEqual(removedPaths, [disk.makeFilePath(for: "entry.json")])
+    XCTAssertTrue(changes.isEmpty)
     XCTAssertEqual(try cache.memoryStorage.object(forKey: "entry.json"), expectedObject)
   }
 

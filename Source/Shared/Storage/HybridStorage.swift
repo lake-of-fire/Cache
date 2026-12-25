@@ -27,6 +27,7 @@ public final class HybridStorage<Key: Hashable, Value> {
       diskStorage.makeFilePath(for: $0) == path
     }
     for key in removedKeys {
+      guard !memoryStorage.objectExists(forKey: key) else { continue }
       notifyObserver(forKey: key, about: .remove)
     }
   }
@@ -53,9 +54,18 @@ extension HybridStorage: StorageAware {
   }
 
   public func removeObject(forKey key: Key) throws {
+    let onConfirmedMissing: (() -> Void)?
+    if memoryStorage.objectExists(forKey: key) {
+      onConfirmedMissing = {
+        self.memoryStorage.removeObject(forKey: key)
+        self.notifyObserver(forKey: key, about: .remove)
+      }
+    } else {
+      onConfirmedMissing = nil
+    }
     try diskStorage.removeObject(forKey: key, onSuccessfulRemoval: { _ in
       self.memoryStorage.removeObject(forKey: key)
-    })
+    }, onConfirmedMissing: onConfirmedMissing)
 
     notifyStorageObservers(about: .remove(key: key))
   }

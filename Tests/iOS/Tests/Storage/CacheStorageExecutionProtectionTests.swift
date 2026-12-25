@@ -328,7 +328,7 @@ final class CacheStorageExecutionProtectionTests: XCTestCase {
         XCTAssertEqual(policy.counts.active, 0)
     }
 
-    func testFailedHybridSingleKeyDeletionPreservesMemoryAndEmitsNoRemoval() throws {
+    func testMissingHybridSingleKeyDeletionClearsWarmMemoryOnce() throws {
         let policy = Policy()
         let diskStorage = try disk(policy)
         let storage = hybrid(diskStorage)
@@ -348,13 +348,17 @@ final class CacheStorageExecutionProtectionTests: XCTestCase {
             keyToken.cancel()
         }
 
-        // Simulate the backing entry disappearing before the disk removal.
+        // Simulate compaction or another disk-only operation removing the file
+        // while the warm memory tier remains readable.
         try FileManager.default.removeItem(atPath: diskStorage.makeFilePath(for: "key"))
-        XCTAssertThrowsError(try storage.removeObject(forKey: "key"))
+        try storage.removeObject(forKey: "key")
 
-        XCTAssertEqual(try storage.memoryStorage.object(forKey: "key"), value)
-        XCTAssertTrue(storageChanges.isEmpty)
-        XCTAssertTrue(keyChanges.isEmpty)
+        XCTAssertFalse(storage.memoryStorage.objectExists(forKey: "key"))
+        XCTAssertEqual(storageChanges, [.remove(key: "key")])
+        XCTAssertEqual(keyChanges, [.remove])
+        XCTAssertThrowsError(try storage.removeObject(forKey: "key"))
+        XCTAssertEqual(storageChanges, [.remove(key: "key")])
+        XCTAssertEqual(keyChanges, [.remove])
         XCTAssertEqual(policy.counts.active, 0)
     }
 
