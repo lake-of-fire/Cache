@@ -466,5 +466,56 @@ final class DiskStorageTests: XCTestCase {
                   "Zero-byte newest entry should remain once totalSize drops to 0 <= targetSize")
   }
 
+  func testMakeFileNameRejectsUnsafeAndOversizedExtensionsAndPreservesSafeOnes() throws {
+    let root = fileManager.temporaryDirectory
+      .appendingPathComponent("cache-ext-safety-" + UUID().uuidString, isDirectory: true)
+    defer { try? fileManager.removeItem(at: root) }
+    let disk = try DiskStorage<String, Data>(
+      config: DiskConfig(name: "ExtSafety", directory: root),
+      transformer: TransformerFactory.forData()
+    )
+
+    let normalName = disk.makeFileName(for: "https://example.com/image.png")
+    XCTAssertTrue(normalName.hasSuffix(".png"), normalName)
+
+    let signature = String(repeating: "a", count: 350)
+    let presignedURL = "https://cdn.example.com/book/cover.jpg?X-Amz-Signature=\(signature)"
+    let presignedName = disk.makeFileName(for: presignedURL)
+    XCTAssertLessThanOrEqual(presignedName.utf8.count, 255)
+    XCTAssertFalse(presignedName.contains("?"))
+    try disk.setObject(Data("cover".utf8), forKey: presignedURL)
+    XCTAssertEqual(try disk.object(forKey: presignedURL), Data("cover".utf8))
+
+    let nulKey = "file.a\u{0}b"
+    let nulName = disk.makeFileName(for: nulKey)
+    XCTAssertFalse(nulName.unicodeScalars.contains(where: { $0.value == 0 }))
+    try disk.setObject(Data("nul-safe".utf8), forKey: nulKey)
+    XCTAssertEqual(try disk.object(forKey: nulKey), Data("nul-safe".utf8))
+
+    let fragmentKey = "https://example.com/doc.html#section"
+    XCTAssertFalse(disk.makeFileName(for: fragmentKey).contains("#"))
+  }
+
+  func testLiteralKeyModeHashesKeysOver255UTF8Bytes() throws {
+    let root = fileManager.temporaryDirectory
+      .appendingPathComponent("cache-long-keys-" + UUID().uuidString, isDirectory: true)
+    defer { try? fileManager.removeItem(at: root) }
+    let disk = try DiskStorage<String, Data>(
+      config: DiskConfig(name: "LongKeys", directory: root, keysAsFilenames: true),
+      transformer: TransformerFactory.forData()
+    )
+
+    let longASCII = String(repeating: "x", count: 260)
+    let longJapanese = String(repeating: "あ", count: 100)
+    for key in [longASCII, longJapanese] {
+      let leaf = URL(fileURLWithPath: disk.makeFilePath(for: key)).lastPathComponent
+      XCTAssertLessThanOrEqual(leaf.utf8.count, 255)
+      XCTAssertNotEqual(leaf, key)
+      let payload = Data("payload".utf8)
+      try disk.setObject(payload, forKey: key)
+      XCTAssertEqual(try disk.object(forKey: key), payload)
+    }
+  }
+
 }
 
