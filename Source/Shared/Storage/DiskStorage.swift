@@ -267,18 +267,30 @@ extension DiskStorage {
         if let key = key as? String {
             let fileExtension = (key as NSString).pathExtension
             let fileName = MD5(key)
-            
-            switch fileExtension.isEmpty {
-            case true:
-                return fileName
-            case false:
+            if Self.isSafeFileExtension(fileExtension, baseNameByteCount: fileName.utf8.count) {
                 return "\(fileName).\(fileExtension)"
             }
+            return fileName
         }
         
         var hasher = self.hasher
         key.hash(into: &hasher)
         return String(hasher.finalize())
+    }
+
+    private static func isSafeFileExtension(_ ext: String, baseNameByteCount: Int) -> Bool {
+        let extBytes = ext.utf8.count
+        guard extBytes > 0, extBytes <= 32, baseNameByteCount + 1 + extBytes <= 255 else {
+            return false
+        }
+        return ext.unicodeScalars.allSatisfy { scalar in
+            let v = scalar.value
+            return (v >= 0x30 && v <= 0x39) // 0-9
+                || (v >= 0x41 && v <= 0x5A) // A-Z
+                || (v >= 0x61 && v <= 0x7A) // a-z
+                || v == 0x2D                // -
+                || v == 0x5F                // _
+        }
     }
     
     /**
@@ -289,6 +301,7 @@ extension DiskStorage {
     func makeFilePath(for key: Key) -> String {
         if config.keysAsFilenames, let keyStr = key as? String,
            !keyStr.isEmpty, keyStr != ".", keyStr != "..",
+           keyStr.utf8.count <= 255,
            !keyStr.contains("/"), !keyStr.contains("\\"),
            !keyStr.unicodeScalars.contains(where: { $0.value == 0 }) {
             // Only a single path component may be a literal cache filename.
