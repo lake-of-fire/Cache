@@ -214,6 +214,101 @@ final class HybridStorageTests: XCTestCase {
     }
   }
 
+  private func diskThroughSymlink(in directory: URL, maxSize: UInt = 0) throws -> DiskStorage<String, Data> {
+    let physical = directory.appendingPathComponent("physical", isDirectory: true)
+    let alias = directory.appendingPathComponent("alias", isDirectory: true)
+    try fileManager.createDirectory(at: physical, withIntermediateDirectories: true)
+    try fileManager.createSymbolicLink(at: alias, withDestinationURL: physical)
+    let disk = try DiskStorage<String, Data>(
+      config: DiskConfig(name: "cache", maxSize: maxSize, directory: alias, keysAsFilenames: true),
+      fileManager: fileManager, transformer: TransformerFactory.forData()
+    )
+    XCTAssertNotEqual(disk.path, URL(fileURLWithPath: disk.path).resolvingSymlinksInPath().path)
+    // Exercise the enumerator returning canonical child URLs on every filesystem.
+    disk.enumerationFactory = { [fileManager] url, keys, options, errorHandler in
+      fileManager.enumerator(at: url.resolvingSymlinksInPath(), includingPropertiesForKeys: keys,
+                             options: options, errorHandler: errorHandler)
+    }
+    return disk
+  }
+
+  func testExpiryThroughSymlinkClearsWarmMemoryBeforeRemovalObservers() throws {
+    let directory = fileManager.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+    defer { try? fileManager.removeItem(at: directory) }
+    let disk = try diskThroughSymlink(in: directory)
+    let memory = MemoryStorage<String, Data>(config: MemoryConfig())
+    let cache = HybridStorage(memoryStorage: memory, diskStorage: disk)
+    let expiredKey = "expired"
+    try cache.setObject(Data([1]), forKey: expiredKey, expiry: .date(Date().addingTimeInterval(-120)))
+
+    let path = disk.makeFilePath(for: expiredKey)
+    XCTAssertTrue(fileManager.fileExists(atPath: path))
+    XCTAssertTrue(memory.objectExists(forKey: expiredKey))
+    var events = [String]()
+    let previousOnRemove = disk.onRemove
+    disk.onRemove = { removedPath in
+      XCTAssertEqual(removedPath, path)
+      XCTAssertFalse(memory.objectExists(forKey: expiredKey))
+      events.append("disk")
+      previousOnRemove?(removedPath)
+    }
+    let keyToken = cache.addObserver(self, forKey: expiredKey) { _, _, change in
+      XCTAssertEqual(change, .remove)
+      XCTAssertFalse(memory.objectExists(forKey: expiredKey))
+      events.append("key")
+    }
+    let storageToken = cache.addStorageObserver(self) { _, _, change in
+      XCTAssertEqual(change, .removeExpired)
+      events.append("storage")
+    }
+    defer {
+      keyToken.cancel()
+      storageToken.cancel()
+    }
+
+    try cache.removeExpiredObjects()
+
+    XCTAssertFalse(fileManager.fileExists(atPath: path))
+    XCTAssertEqual(events, ["disk", "key", "storage"])
+  }
+
+  func testSizeEvictionThroughSymlinkNotifiesColdKeyAndPreservesWarmValue() throws {
+    let directory = fileManager.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+    defer { try? fileManager.removeItem(at: directory) }
+    let disk = try diskThroughSymlink(in: directory, maxSize: 1)
+    let memory = MemoryStorage<String, Data>(config: MemoryConfig())
+    let cache = HybridStorage(memoryStorage: memory, diskStorage: disk)
+    let warm = Data(repeating: 0xA5, count: 64 * 1024)
+    try cache.setObject(warm, forKey: "warm")
+    try disk.setObject(Data(repeating: 0x5A, count: 64 * 1024), forKey: "cold")
+
+    var diskPaths = [String]()
+    let previousOnRemove = disk.onRemove
+    disk.onRemove = { path in
+      diskPaths.append(path)
+      previousOnRemove?(path)
+    }
+    var warmChanges = [KeyChange<Data>]()
+    var coldChanges = [KeyChange<Data>]()
+    let warmToken = cache.addObserver(self, forKey: "warm") { _, _, change in warmChanges.append(change) }
+    let coldToken = cache.addObserver(self, forKey: "cold") { _, _, change in coldChanges.append(change) }
+    defer {
+      warmToken.cancel()
+      coldToken.cancel()
+    }
+
+    try cache.removeExpiredObjects()
+
+    let expectedPaths = ["cold", "warm"].map { disk.makeFilePath(for: $0) }
+    XCTAssertEqual(diskPaths.sorted(), expectedPaths.sorted())
+    for path in expectedPaths {
+      XCTAssertFalse(fileManager.fileExists(atPath: path))
+    }
+    XCTAssertEqual(try cache.object(forKey: "warm"), warm)
+    XCTAssertTrue(warmChanges.isEmpty)
+    XCTAssertEqual(coldChanges, [.remove])
+  }
+
   func testDiskBudgetCompactionKeepsValidWarmMemoryEntry() throws {
     let directory = fileManager.temporaryDirectory
       .appendingPathComponent("hybrid-size-" + UUID().uuidString, isDirectory: true)

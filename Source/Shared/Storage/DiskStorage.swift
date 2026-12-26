@@ -143,7 +143,7 @@ extension DiskStorage: StorageAware {
                 try fileManager.removeItem(atPath: filePath)
             } catch let error as CocoaError where error.code == .fileNoSuchFile {
                 try checkpoint()
-                guard !fileManager.fileExists(atPath: filePath), let onConfirmedMissing else {
+                guard let onConfirmedMissing, confirmsMissingItem(atPath: filePath) else {
                     throw error
                 }
                 try checkpoint()
@@ -155,6 +155,19 @@ extension DiskStorage: StorageAware {
         }
     }
     
+    // fileExists can also be false when inspecting the path is denied. Only
+    // an actual absence lets HybridStorage complete a memory-only removal.
+    private func confirmsMissingItem(atPath path: String) -> Bool {
+        do {
+            _ = try fileManager.attributesOfItem(atPath: path)
+            return false
+        } catch let error as CocoaError {
+            return error.code == .fileNoSuchFile || error.code == .fileReadNoSuchFile
+        } catch {
+            return false
+        }
+    }
+
     public func removeAll() throws {
         return try withExecutionProtection { checkpoint in
             try checkpoint()
@@ -243,8 +256,9 @@ extension DiskStorage: StorageAware {
                 } catch let error as CocoaError where error.code == .fileNoSuchFile {
                     continue
                 }
-                onSuccessfulExpiryRemoval?(url.path)
-                onRemove?(url.path)
+                let removedPath = removalPath(for: url)
+                onSuccessfulExpiryRemoval?(removedPath)
+                onRemove?(removedPath)
             }
 
             // Remove objects if storage size exceeds max size
@@ -311,6 +325,18 @@ extension DiskStorage {
         return "\(path)/\(makeFileName(for: key))"
     }
     
+    // Enumeration can resolve an alias such as /var to /private/var. Report
+    // direct children using the same directory spelling as makeFilePath.
+    private func removalPath(for url: URL) -> String {
+        let parent = url.deletingLastPathComponent()
+        if parent.path == path { return url.path }
+        let directory = URL(fileURLWithPath: path, isDirectory: true)
+        guard parent.resolvingSymlinksInPath().path == directory.resolvingSymlinksInPath().path else {
+            return url.path
+        }
+        return "\(path)/\(url.lastPathComponent)"
+    }
+
     func createDirectory() throws {
         try withExecutionProtection { try createDirectory(checkpoint: $0) }
     }
@@ -352,7 +378,7 @@ extension DiskStorage {
             try checkpoint()
             do {
                 try fileManager.removeItem(at: file.url)
-                onRemove?(file.url.path)
+                onRemove?(removalPath(for: file.url))
             } catch let error as CocoaError where error.code == .fileNoSuchFile {
                 // File was already deleted concurrently; deduct its size below so
                 // live entries are not over-evicted, while skipping onRemove.
