@@ -52,6 +52,28 @@ final class CacheStorageExecutionProtectionTests: XCTestCase {
         }
     }
 
+    private final class DeletionErrorFileManager: FileManager, @unchecked Sendable {
+        var blockedPath: String?
+        var deletionError: CocoaError.Code?
+        var inspectionError: CocoaError.Code?
+        private(set) var rejectedRemovals = 0
+
+        override func removeItem(atPath path: String) throws {
+            if path == blockedPath, let deletionError {
+                rejectedRemovals += 1
+                throw CocoaError(deletionError)
+            }
+            try super.removeItem(atPath: path)
+        }
+
+        override func attributesOfItem(atPath path: String) throws -> [FileAttributeKey: Any] {
+            if path == blockedPath, let inspectionError {
+                throw CocoaError(inspectionError)
+            }
+            return try super.attributesOfItem(atPath: path)
+        }
+    }
+
     /// Expires just after admitting metadata for the first enumerated URL.
     /// Further traversal must perform another admission before advancing.
     private final class EnumerationProbe: @unchecked Sendable {
@@ -294,6 +316,246 @@ final class CacheStorageExecutionProtectionTests: XCTestCase {
         XCTAssertThrowsError(try storage.setDirectoryAttributes([.modificationDate: Date()]))
         XCTAssertNil(storage.totalSize)
         XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: storage.makeFilePath(for: "key"))), Data([1]))
+        XCTAssertEqual(policy.counts.active, 0)
+    }
+
+    func testDeniedHybridSingleKeyRemovalPreservesMemoryAndEmitsNoRemoval() throws {
+        let policy = Policy()
+        let diskStorage = try disk(policy)
+        let storage = hybrid(diskStorage)
+        let value = Data([1])
+        try storage.setObject(value, forKey: "key")
+
+        var storageChanges = [StorageChange<String>]()
+        var keyChanges = [KeyChange<Data>]()
+        let storageToken = storage.addStorageObserver(self) { _, _, change in
+            storageChanges.append(change)
+        }
+        let keyToken = storage.addObserver(self, forKey: "key") { _, _, change in
+            keyChanges.append(change)
+        }
+        defer {
+            storageToken.cancel()
+            keyToken.cancel()
+        }
+
+        policy.deny()
+        XCTAssertThrowsError(try storage.removeObject(forKey: "key"))
+
+        XCTAssertEqual(try storage.memoryStorage.object(forKey: "key"), value)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: diskStorage.makeFilePath(for: "key")))
+        XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: diskStorage.makeFilePath(for: "key"))), value)
+        XCTAssertTrue(storageChanges.isEmpty)
+        XCTAssertTrue(keyChanges.isEmpty)
+        XCTAssertEqual(policy.counts.active, 0)
+    }
+
+    func testFilesystemDeletionFailurePreservesBothHybridTiersAndEmitsNoRemoval() throws {
+        let policy = Policy()
+        let fileManager = DeletionErrorFileManager()
+        let diskStorage = try DiskStorage<String, Data>(
+            config: DiskConfig(name: "unlink-failure", directory: directory),
+            fileManager: fileManager, transformer: TransformerFactory.forData(),
+            acquireExecutionLease: { try policy.acquire() }
+        )
+        let storage = hybrid(diskStorage)
+        let value = Data([1, 2, 3])
+        try storage.setObject(value, forKey: "key")
+        fileManager.blockedPath = diskStorage.makeFilePath(for: "key")
+
+        var events = [String]()
+        let previousOnRemove = diskStorage.onRemove
+        diskStorage.onRemove = { path in
+            events.append("disk")
+            previousOnRemove?(path)
+        }
+        let keyToken = storage.addObserver(self, forKey: "key") { _, _, _ in events.append("key") }
+        let storageToken = storage.addStorageObserver(self) { _, _, _ in events.append("storage") }
+        defer {
+            keyToken.cancel()
+            storageToken.cancel()
+        }
+
+        let cases: [(deletion: CocoaError.Code, inspection: CocoaError.Code?)] = [
+            (.fileWriteNoPermission, nil),
+            (.fileNoSuchFile, nil),
+            (.fileNoSuchFile, .fileReadNoPermission),
+        ]
+        for failure in cases {
+            fileManager.deletionError = failure.deletion
+            fileManager.inspectionError = failure.inspection
+            XCTAssertThrowsError(try storage.removeObject(forKey: "key")) { error in
+                XCTAssertEqual((error as? CocoaError)?.code, failure.deletion)
+            }
+            fileManager.inspectionError = nil
+            XCTAssertEqual(try storage.memoryStorage.object(forKey: "key"), value)
+            XCTAssertEqual(try diskStorage.object(forKey: "key"), value)
+            XCTAssertTrue(events.isEmpty)
+            XCTAssertEqual(policy.counts.active, 0)
+        }
+        XCTAssertEqual(fileManager.rejectedRemovals, cases.count)
+    }
+
+    func testMissingHybridSingleKeyDeletionClearsWarmMemoryOnce() throws {
+        let policy = Policy()
+        let diskStorage = try disk(policy)
+        let storage = hybrid(diskStorage)
+        let value = Data([2])
+        try storage.setObject(value, forKey: "key")
+
+        var events = [String]()
+        let previousOnRemove = diskStorage.onRemove
+        diskStorage.onRemove = { path in
+            events.append("disk")
+            previousOnRemove?(path)
+        }
+        var storageChanges = [StorageChange<String>]()
+        var keyChanges = [KeyChange<Data>]()
+        let storageToken = storage.addStorageObserver(self) { _, _, change in
+            events.append("storage")
+            storageChanges.append(change)
+        }
+        let keyToken = storage.addObserver(self, forKey: "key") { _, storage, change in
+            XCTAssertFalse(storage.memoryStorage.objectExists(forKey: "key"))
+            events.append("key")
+            keyChanges.append(change)
+        }
+        defer {
+            storageToken.cancel()
+            keyToken.cancel()
+        }
+
+        // Simulate compaction or another disk-only operation removing the file
+        // while the warm memory tier remains readable.
+        try FileManager.default.removeItem(atPath: diskStorage.makeFilePath(for: "key"))
+        try storage.removeObject(forKey: "key")
+
+        XCTAssertFalse(storage.memoryStorage.objectExists(forKey: "key"))
+        XCTAssertEqual(storageChanges, [.remove(key: "key")])
+        XCTAssertEqual(keyChanges, [.remove])
+        XCTAssertThrowsError(try storage.removeObject(forKey: "key"))
+        XCTAssertEqual(storageChanges, [.remove(key: "key")])
+        XCTAssertEqual(keyChanges, [.remove])
+        XCTAssertEqual(events, ["key", "storage"])
+        XCTAssertEqual(policy.counts.active, 0)
+    }
+
+    func testSuccessfulHybridKeyRemovalClearsMemoryBeforeKeyNotification() throws {
+        let policy = Policy()
+        let diskStorage = try disk(policy)
+        let storage = hybrid(diskStorage)
+        let value = Data([3])
+        try storage.setObject(value, forKey: "key")
+
+        let path = diskStorage.makeFilePath(for: "key")
+        let memory = storage.memoryStorage
+        var events = [String]()
+        let previousOnRemove = diskStorage.onRemove
+        diskStorage.onRemove = { removedPath in
+            XCTAssertEqual(removedPath, path)
+            XCTAssertFalse(FileManager.default.fileExists(atPath: path))
+            XCTAssertFalse(memory.objectExists(forKey: "key"))
+            events.append("disk")
+            previousOnRemove?(removedPath)
+        }
+        var keyChanges = [KeyChange<Data>]()
+        let keyToken = storage.addObserver(self, forKey: "key") { _, storage, change in
+            XCTAssertNil(try? storage.memoryStorage.entry(forKey: "key"))
+            events.append("key")
+            keyChanges.append(change)
+        }
+        let storageToken = storage.addStorageObserver(self) { _, _, change in
+            XCTAssertEqual(change, .remove(key: "key"))
+            events.append("storage")
+        }
+        defer {
+            keyToken.cancel()
+            storageToken.cancel()
+        }
+
+        try storage.removeObject(forKey: "key")
+
+        XCTAssertEqual(keyChanges, [.remove])
+        XCTAssertEqual(events, ["disk", "key", "storage"])
+        XCTAssertThrowsError(try storage.memoryStorage.entry(forKey: "key"))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: diskStorage.makeFilePath(for: "key")))
+        XCTAssertEqual(policy.counts.active, 0)
+    }
+
+    func testDeniedHybridExpirySweepPreservesMemoryAndEmitsNoRemoval() throws {
+        let policy = Policy()
+        let diskStorage = try disk(policy)
+        let storage = hybrid(diskStorage)
+        let value = Data([4])
+        try storage.setObject(value, forKey: "expired", expiry: .date(.distantPast))
+
+        var storageChanges = [StorageChange<String>]()
+        var keyChanges = [KeyChange<Data>]()
+        let storageToken = storage.addStorageObserver(self) { _, _, change in
+            storageChanges.append(change)
+        }
+        let keyToken = storage.addObserver(self, forKey: "expired") { _, _, change in
+            keyChanges.append(change)
+        }
+        defer {
+            storageToken.cancel()
+            keyToken.cancel()
+        }
+
+        policy.deny()
+        XCTAssertThrowsError(try storage.removeExpiredObjects())
+
+        XCTAssertEqual(try storage.memoryStorage.object(forKey: "expired"), value)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: diskStorage.makeFilePath(for: "expired")))
+        XCTAssertTrue(storageChanges.isEmpty)
+        XCTAssertTrue(keyChanges.isEmpty)
+        XCTAssertEqual(policy.counts.active, 0)
+    }
+
+    func testPartialHybridExpirySweepKeepsUnremovedEntriesReadable() throws {
+        let policy = Policy()
+        let diskStorage = try disk(policy)
+        let storage = hybrid(diskStorage)
+        let keys = ["first", "second", "third"]
+        let value = Data([5])
+        for key in keys {
+            try storage.setObject(value, forKey: key, expiry: .date(.distantPast))
+        }
+
+        var removedKeys = [String]()
+        var storageChanges = [StorageChange<String>]()
+        let storageToken = storage.addStorageObserver(self) { _, _, change in
+            storageChanges.append(change)
+        }
+        let keyTokens = keys.map { key in
+            storage.addObserver(self, forKey: key) { _, _, _ in
+                removedKeys.append(key)
+            }
+        }
+        defer {
+            storageToken.cancel()
+            keyTokens.forEach { $0.cancel() }
+        }
+
+        let previousOnRemove = diskStorage.onRemove
+        diskStorage.onRemove = { path in
+            previousOnRemove?(path)
+            policy.expire()
+        }
+        XCTAssertThrowsError(try storage.removeExpiredObjects())
+
+        let removedFromDisk = keys.filter {
+            !FileManager.default.fileExists(atPath: diskStorage.makeFilePath(for: $0))
+        }
+        XCTAssertEqual(removedFromDisk.count, 1)
+        XCTAssertEqual(removedKeys, removedFromDisk)
+        for key in keys where removedFromDisk.contains(key) {
+            XCTAssertThrowsError(try storage.memoryStorage.entry(forKey: key))
+        }
+        for key in keys where !removedFromDisk.contains(key) {
+            XCTAssertEqual(try storage.memoryStorage.object(forKey: key), value)
+        }
+        XCTAssertTrue(storageChanges.isEmpty)
         XCTAssertEqual(policy.counts.active, 0)
     }
 
