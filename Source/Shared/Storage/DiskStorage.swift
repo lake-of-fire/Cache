@@ -131,16 +131,43 @@ extension DiskStorage: StorageAware {
 
     // The call-local completion lets HybridStorage update its owned memory tier
     // without changing the existing onRemove observer semantics.
-    func removeObject(forKey key: Key, onSuccessfulRemoval: ((String) -> Void)?) throws {
+    func removeObject(
+        forKey key: Key,
+        onSuccessfulRemoval: ((String) -> Void)?,
+        onConfirmedMissing: (() -> Void)? = nil
+    ) throws {
         return try withExecutionProtection { checkpoint in
             let filePath = makeFilePath(for: key)
             try checkpoint()
-            try fileManager.removeItem(atPath: filePath)
+            do {
+                try fileManager.removeItem(atPath: filePath)
+            } catch let error as CocoaError where error.code == .fileNoSuchFile {
+                try checkpoint()
+                guard let onConfirmedMissing, confirmsMissingItem(atPath: filePath) else {
+                    throw error
+                }
+                try checkpoint()
+                onConfirmedMissing()
+                return
+            }
             onSuccessfulRemoval?(filePath)
             onRemove?(filePath)
         }
     }
     
+    // fileExists can also be false when inspecting the path is denied. Only
+    // an actual absence lets HybridStorage complete a memory-only removal.
+    private func confirmsMissingItem(atPath path: String) -> Bool {
+        do {
+            _ = try fileManager.attributesOfItem(atPath: path)
+            return false
+        } catch let error as CocoaError {
+            return error.code == .fileNoSuchFile || error.code == .fileReadNoSuchFile
+        } catch {
+            return false
+        }
+    }
+
     public func removeAll() throws {
         return try withExecutionProtection { checkpoint in
             try checkpoint()
@@ -311,7 +338,7 @@ extension DiskStorage {
         return "\(path)/\(makeFileName(for: key))"
     }
     
-    // Enumeration can resolve an alias (e.g. /var to /private/var). Report
+    // Enumeration can resolve an alias such as /var to /private/var. Report
     // direct children using the same directory spelling as makeFilePath.
     private func removalPath(for url: URL) -> String {
         let parent = url.deletingLastPathComponent()
