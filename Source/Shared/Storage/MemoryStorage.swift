@@ -32,17 +32,21 @@ public class MemoryStorage<Key: Hashable, Value>: StorageAware {
   }
 
   fileprivate let cache = NSCache<WrappedKey, MemoryCapsule>()
+  private let mutationLock = NSLock()
   private let keysLock = NSLock()
   // Memory cache keys mapped to the active capsule token
   fileprivate var keyTokens = [Key: UUID]()
   private var cacheDelegate: MemoryCacheDelegate?
   /// Configuration
   fileprivate let config: MemoryConfig
+  #if DEBUG
+  internal var beforeExpiredRemovalForTesting: ((Key) -> Void)?
+  #endif
 
   public init(config: MemoryConfig) {
     self.config = config
-    self.cache.countLimit = Int(config.countLimit)
-    self.cache.totalCostLimit = Int(config.totalCostLimit)
+    self.cache.countLimit = Int(min(config.countLimit, UInt(Int.max)))
+    self.cache.totalCostLimit = Int(min(config.totalCostLimit, UInt(Int.max)))
     let delegate = MemoryCacheDelegate { [weak self] capsule in
       guard let self, let key = capsule.key as? Key else { return }
       self.handleEvictedCapsule(token: capsule.token, forKey: key)
@@ -53,6 +57,12 @@ public class MemoryStorage<Key: Hashable, Value>: StorageAware {
 
   deinit {
     cache.delegate = nil
+  }
+
+  fileprivate func withMutationLock<T>(_ work: () -> T) -> T {
+    mutationLock.lock()
+    defer { mutationLock.unlock() }
+    return work()
   }
 
   fileprivate func withKeysLock<T>(_ work: () -> T) -> T {
@@ -66,6 +76,26 @@ public class MemoryStorage<Key: Hashable, Value>: StorageAware {
       if keyTokens[key] == token {
         keyTokens.removeValue(forKey: key)
       }
+    }
+  }
+
+  private func removeObjectIfTokenMatches(_ token: UUID, forKey key: Key) {
+    withMutationLock {
+      let shouldRemove = withKeysLock { () -> Bool in
+        guard keyTokens[key] == token else { return false }
+        keyTokens.removeValue(forKey: key)
+        return true
+      }
+      if shouldRemove {
+        cache.removeObject(forKey: WrappedKey(key))
+      }
+    }
+  }
+
+  private func pruneMissingEntryIfTokenMatches(_ token: UUID, forKey key: Key) {
+    withMutationLock {
+      guard cache.object(forKey: WrappedKey(key)) == nil else { return }
+      handleEvictedCapsule(token: token, forKey: key)
     }
   }
 }
@@ -87,28 +117,35 @@ extension MemoryStorage {
       key: key,
       token: token
     )
-    withKeysLock {
-      keyTokens[key] = token
+    withMutationLock {
+      withKeysLock {
+        keyTokens[key] = token
+      }
+      cache.setObject(capsule, forKey: WrappedKey(key))
     }
-    cache.setObject(capsule, forKey: WrappedKey(key))
   }
 
   public func removeAll() {
-    withKeysLock {
-      keyTokens.removeAll()
+    withMutationLock {
+      withKeysLock {
+        keyTokens.removeAll()
+      }
+      cache.removeAllObjects()
     }
-    cache.removeAllObjects()
   }
 
   public func removeExpiredObjects() {
     let snapshot = withKeysLock { Array(keyTokens) }
     for (key, token) in snapshot {
       guard let capsule = cache.object(forKey: WrappedKey(key)) else {
-        handleEvictedCapsule(token: token, forKey: key)
+        pruneMissingEntryIfTokenMatches(token, forKey: key)
         continue
       }
       if capsule.expiry.isExpired {
-        removeObject(forKey: key)
+        #if DEBUG
+        beforeExpiredRemovalForTesting?(key)
+        #endif
+        removeObjectIfTokenMatches(capsule.token, forKey: key)
       }
     }
   }
@@ -117,27 +154,34 @@ extension MemoryStorage {
     let expectedToken = withKeysLock { keyTokens[key] }
     guard let capsule = cache.object(forKey: WrappedKey(key)) else {
       if let expectedToken {
-        handleEvictedCapsule(token: expectedToken, forKey: key)
+        pruneMissingEntryIfTokenMatches(expectedToken, forKey: key)
       }
       return
     }
     if capsule.expiry.isExpired {
-      removeObject(forKey: key)
+      #if DEBUG
+      beforeExpiredRemovalForTesting?(key)
+      #endif
+      removeObjectIfTokenMatches(capsule.token, forKey: key)
     }
   }
 
   public func removeObject(forKey key: Key) {
-    withKeysLock {
-      keyTokens.removeValue(forKey: key)
+    withMutationLock {
+      withKeysLock {
+        keyTokens.removeValue(forKey: key)
+      }
+      cache.removeObject(forKey: WrappedKey(key))
     }
-    cache.removeObject(forKey: WrappedKey(key))
   }
     
   public func removeInMemoryObject(forKey key: Key) throws {
-    withKeysLock {
-      keyTokens.removeValue(forKey: key)
+    withMutationLock {
+      withKeysLock {
+        keyTokens.removeValue(forKey: key)
+      }
+      cache.removeObject(forKey: WrappedKey(key))
     }
-    cache.removeObject(forKey: WrappedKey(key))
   }
 
   public func entry(forKey key: Key) throws -> Entry<Value> {
