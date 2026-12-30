@@ -25,6 +25,9 @@ public extension JSONDecoder {
   /// - Returns: Codable object
   /// - Throws: Error if failed
   static func decode<T: Codable>(_ json: [String: Any], to type: T.Type) throws -> T {
+    guard JSONSerialization.isValidJSONObject(json) else {
+      throw StorageError.decodingFailed
+    }
     let data = try JSONSerialization.data(withJSONObject: json, options: [])
     return try decode(data, to: type)
   }

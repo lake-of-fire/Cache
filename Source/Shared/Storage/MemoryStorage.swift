@@ -79,7 +79,8 @@ public class MemoryStorage<Key: Hashable, Value>: StorageAware {
     }
   }
 
-  private func removeObjectIfTokenMatches(_ token: UUID, forKey key: Key) {
+  @discardableResult
+  private func removeObjectIfTokenMatches(_ token: UUID, forKey key: Key) -> Bool {
     withMutationLock {
       let shouldRemove = withKeysLock { () -> Bool in
         guard keyTokens[key] == token else { return false }
@@ -89,6 +90,7 @@ public class MemoryStorage<Key: Hashable, Value>: StorageAware {
       if shouldRemove {
         cache.removeObject(forKey: WrappedKey(key))
       }
+      return shouldRemove
     }
   }
 
@@ -135,7 +137,12 @@ extension MemoryStorage {
   }
 
   public func removeExpiredObjects() {
+    _ = removeExpiredObjectsReturningKeys()
+  }
+
+  internal func removeExpiredObjectsReturningKeys() -> [Key] {
     let snapshot = withKeysLock { Array(keyTokens) }
+    var removedKeys = [Key]()
     for (key, token) in snapshot {
       guard let capsule = cache.object(forKey: WrappedKey(key)) else {
         pruneMissingEntryIfTokenMatches(token, forKey: key)
@@ -145,9 +152,12 @@ extension MemoryStorage {
         #if DEBUG
         beforeExpiredRemovalForTesting?(key)
         #endif
-        removeObjectIfTokenMatches(capsule.token, forKey: key)
+        if removeObjectIfTokenMatches(capsule.token, forKey: key) {
+          removedKeys.append(key)
+        }
       }
     }
+    return removedKeys
   }
 
   public func removeObjectIfExpired(forKey key: Key) {

@@ -51,63 +51,50 @@ public class TransformerFactory {
         fromData: @escaping (Data) throws -> T
     ) -> Transformer<T> {
         let expectedChecksum = expectedChecksum.lowercased()
+        let verifyAndDecode: (Data) throws -> T = { data in
+            let actualHex = sha1Checksum(for: data)
+            guard actualHex == expectedChecksum else {
+                print("TransformerFactory.forMemoryMappedFileWithChecksum: SHA-1 mismatch. Expected \(expectedChecksum), got \(actualHex)")
+                throw NSError(domain: "TransformerFactory", code: 5, userInfo: [
+                    NSLocalizedDescriptionKey: "SHA-1 mismatch. Expected \(expectedChecksum), got \(actualHex)"
+                ])
+            }
+            return try fromData(data)
+        }
         return Transformer<T>(
             toData: { object in
                 try toData(object)
             },
-            fromData: { data in
-                fatalError("TransformFactory.forMemoryMappedFileWithChecksum requires fromFile")
-            },
+            fromData: verifyAndDecode,
             fromFile: { fileURL in
-                // Calculate the SHA-1 checksum directly from the file
-                let actualHex = try sha1Checksum(for: fileURL)
-                
-                guard actualHex == expectedChecksum else {
-                    print("TransformerFactory.forMemoryMappedFileWithChecksum: SHA-1 mismatch. Expected \(expectedChecksum), got \(actualHex)")
-                    throw NSError(domain: "TransformerFactory", code: 5, userInfo: [
-                        NSLocalizedDescriptionKey: "SHA-1 mismatch. Expected \(expectedChecksum), got \(actualHex)"
-                    ])
-                }
-                
-                // Read the file content into memory-mapped data
+                // Map the file once so the checksum verifies the exact bytes passed to fromData.
                 let data = try Data(contentsOf: fileURL, options: .mappedIfSafe)
-                return try fromData(data)
+                return try verifyAndDecode(data)
             }
         )
     }
 }
 
-/// Computes the SHA-1 checksum for a file, mimicking the behavior of the `sha1` CLI tool.
-///
-/// - Parameter fileURL: The URL of the file to hash.
-/// - Returns: The hexadecimal SHA-1 checksum string.
-/// - Throws: An error if the file cannot be read.
-fileprivate func sha1Checksum(for fileURL: URL) throws -> String {
-    let bufferSize = 64 * 1024 // 64 KB buffer size
-    
-    // Open the file
-    let fileHandle = try FileHandle(forReadingFrom: fileURL)
-    defer { fileHandle.closeFile() }
-    
-    // Initialize the SHA-1 context
+/// Computes the SHA-1 checksum for in-memory or memory-mapped data in CC_LONG-safe chunks.
+fileprivate func sha1Checksum(for data: Data) -> String {
     var context = CC_SHA1_CTX()
     CC_SHA1_Init(&context)
-    
-    // Read the file in chunks and update the hash
-    while autoreleasepool(invoking: {
-        let data = fileHandle.readData(ofLength: bufferSize)
-        guard !data.isEmpty else { return false }
-        
+
+    if !data.isEmpty {
+        let maxChunkSize = 64 * 1024 * 1024
         data.withUnsafeBytes { buffer in
-            _ = CC_SHA1_Update(&context, buffer.baseAddress, CC_LONG(buffer.count))
+            guard let baseAddress = buffer.baseAddress else { return }
+            var offset = 0
+            while offset < buffer.count {
+                let chunkSize = min(maxChunkSize, buffer.count - offset)
+                _ = CC_SHA1_Update(&context, baseAddress.advanced(by: offset), CC_LONG(chunkSize))
+                offset += chunkSize
+            }
         }
-        return true
-    }) {}
-    
-    // Finalize the hash
+    }
+
     var digest = [UInt8](repeating: 0, count: Int(CC_SHA1_DIGEST_LENGTH))
     CC_SHA1_Final(&digest, &context)
-    
-    // Convert the digest to a hexadecimal string
+
     return digest.map { String(format: "%02x", $0) }.joined()
 }

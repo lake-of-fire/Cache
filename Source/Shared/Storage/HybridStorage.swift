@@ -79,7 +79,8 @@ extension HybridStorage: StorageAware {
     var keyChange: KeyChange<Value>?
 
     if keyObservations[key] != nil {
-      keyChange = .edit(before: try? self.object(forKey: key), after: object)
+      let previousObject = (try? memoryStorage.object(forKey: key)) ?? (try? diskStorage.object(forKey: key))
+      keyChange = .edit(before: previousObject, after: object)
     }
 
     try diskStorage.setObject(object, forKey: key, expiry: expiry)
@@ -106,12 +107,20 @@ extension HybridStorage: StorageAware {
     let memoryKeysByPath = Dictionary(grouping: memoryStorage.allKeys) {
       diskStorage.makeFilePath(for: $0)
     }
-    try diskStorage.removeExpiredObjects(onSuccessfulExpiryRemoval: { path in
+    let survivingDiskPaths = try diskStorage.removeExpiredObjects(onSuccessfulExpiryRemoval: { path in
       for key in memoryKeysByPath[path] ?? [] {
         self.memoryStorage.removeObjectIfExpired(forKey: key)
       }
     })
-    memoryStorage.removeExpiredObjects()
+    let removedMemoryKeys = memoryStorage.removeExpiredObjectsReturningKeys()
+    for key in removedMemoryKeys {
+      guard keyObservations[key] != nil,
+            !memoryStorage.objectExists(forKey: key),
+            !survivingDiskPaths.contains(diskStorage.makeFilePath(for: key)) else {
+        continue
+      }
+      notifyObserver(forKey: key, about: .remove)
+    }
 
     notifyStorageObservers(about: .removeExpired)
   }

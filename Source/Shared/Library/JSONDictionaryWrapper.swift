@@ -29,6 +29,9 @@ public struct JSONDictionaryWrapper: Codable {
   }
 
   public func encode(to encoder: Encoder) throws {
+    guard JSONSerialization.isValidJSONObject(jsonDictionary) else {
+      throw StorageError.encodingFailed
+    }
     var container = encoder.container(keyedBy: CodingKeys.self)
     let data = try JSONSerialization.data(
       withJSONObject: jsonDictionary,
