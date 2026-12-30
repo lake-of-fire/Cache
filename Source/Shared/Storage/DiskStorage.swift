@@ -189,12 +189,13 @@ extension DiskStorage: StorageAware {
     }
     
     public func removeExpiredObjects() throws {
-        try removeExpiredObjects(onSuccessfulExpiryRemoval: nil)
+        _ = try removeExpiredObjects(onSuccessfulExpiryRemoval: nil)
     }
 
     // This completion is limited to successful expiry deletions; size-budget
     // evictions keep the disk observer callback but do not invalidate memory.
-    func removeExpiredObjects(onSuccessfulExpiryRemoval: ((String) -> Void)?) throws {
+    @discardableResult
+    func removeExpiredObjects(onSuccessfulExpiryRemoval: ((String) -> Void)?) throws -> Set<String> {
         return try withExecutionProtection { checkpoint in
             let storageURL = URL(fileURLWithPath: path, isDirectory: true)
             let resourceKeys: [URLResourceKey] = [
@@ -204,6 +205,7 @@ extension DiskStorage: StorageAware {
             ]
             var resourceObjects = [ResourceObject]()
             var filesToDelete = [URL]()
+            var survivingPaths = Set<String>()
             var totalSize: UInt = 0
             try checkpoint()
             let fileEnumerator = makeEnumerator(
@@ -239,6 +241,8 @@ extension DiskStorage: StorageAware {
                     continue
                 }
 
+                survivingPaths.insert(removalPath(for: url))
+
                 if let fileSize = resourceValues.totalFileAllocatedSize {
                     if fileSize > 0 {
                         let (nextTotal, overflow) = totalSize.addingReportingOverflow(UInt(fileSize))
@@ -262,7 +266,9 @@ extension DiskStorage: StorageAware {
             }
 
             // Remove objects if storage size exceeds max size
-            try removeResourceObjects(resourceObjects, totalSize: totalSize, checkpoint: checkpoint)
+            let removedByBudget = try removeResourceObjects(resourceObjects, totalSize: totalSize, checkpoint: checkpoint)
+            survivingPaths.subtract(removedByBudget)
+            return survivingPaths
         }
     }
 
@@ -329,8 +335,7 @@ extension DiskStorage {
         if config.keysAsFilenames, let keyStr = key as? String,
            !keyStr.isEmpty, keyStr != ".", keyStr != "..",
            keyStr.utf8.count <= 255,
-           !keyStr.contains("/"), !keyStr.contains("\\"),
-           !keyStr.unicodeScalars.contains(where: { $0.value == 0 }) {
+           !keyStr.unicodeScalars.contains(where: { $0.value == 0 || $0.value == 0x2F || $0.value == 0x5C }) {
             // Only a single path component may be a literal cache filename.
             // Unsafe names take the deterministic hashed path, never a parent.
             return "\(path)/\(keyStr)"
@@ -370,16 +375,18 @@ extension DiskStorage {
      - Parameter totalSize: Total size
      */
     func removeResourceObjects(_ objects: [ResourceObject], totalSize: UInt) throws {
-        try withExecutionProtection { try removeResourceObjects(objects, totalSize: totalSize, checkpoint: $0) }
+        _ = try withExecutionProtection { try removeResourceObjects(objects, totalSize: totalSize, checkpoint: $0) }
     }
 
-    private func removeResourceObjects(_ objects: [ResourceObject], totalSize: UInt, checkpoint: () throws -> Void) throws {
+    @discardableResult
+    private func removeResourceObjects(_ objects: [ResourceObject], totalSize: UInt, checkpoint: () throws -> Void) throws -> Set<String> {
         guard config.maxSize > 0 && totalSize > config.maxSize else {
-            return
+            return []
         }
         
         var totalSize = totalSize
         let targetSize = config.maxSize / 2
+        var removedPaths = Set<String>()
         
         let sortedFiles = objects.sorted {
             let time1 = $0.resourceValues.contentModificationDate?.timeIntervalSinceReferenceDate ?? -.infinity
@@ -391,10 +398,13 @@ extension DiskStorage {
             try checkpoint()
             do {
                 try fileManager.removeItem(at: file.url)
-                onRemove?(removalPath(for: file.url))
+                let removedPath = removalPath(for: file.url)
+                removedPaths.insert(removedPath)
+                onRemove?(removedPath)
             } catch let error as CocoaError where error.code == .fileNoSuchFile {
                 // File was already deleted concurrently; deduct its size below so
                 // live entries are not over-evicted, while skipping onRemove.
+                removedPaths.insert(removalPath(for: file.url))
             }
             
             if let fileSize = file.resourceValues.totalFileAllocatedSize, fileSize > 0 {
@@ -406,6 +416,7 @@ extension DiskStorage {
                 break
             }
         }
+        return removedPaths
     }
     
     /**

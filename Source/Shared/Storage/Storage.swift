@@ -84,7 +84,9 @@ public final class Storage<Key: Hashable, Value> {
   }
 
   /// Used for async operations
-  public lazy var async = self.asyncStorage
+  public var async: AsyncStorage<Key, Value> {
+    asyncStorage
+  }
 }
 
 extension Storage: StorageAware {
